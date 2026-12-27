@@ -24,13 +24,18 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_PRODUCT_PROPERTIES += \
     ro.product.cpu.abi=arm64-v8a
 
-# Disable IR validation in production Berberis heavy tier for higher gaming FPS (Digitalis flag)
+# Keep Berberis IR validation enabled by default for release translator safety (P1-08).
+# Opt-in profiling builds may set AETHER_BERBERIS_DISABLE_IR_CHECK=true.
+ifeq ($(AETHER_BERBERIS_DISABLE_IR_CHECK),true)
 PRODUCT_SYSTEM_PROPERTIES += \
-    ro.berberis.flags=disable-ir-check \
+    ro.berberis.flags=disable-ir-check
+endif
+
+PRODUCT_SYSTEM_PROPERTIES += \
     ro.aetheros.version=0.9.0 \
     ro.aetheros.edition=gaming
 
-# Include AetherHome modern tablet launcher if staged under prebuilts/aether-home
+# Include AetherHome modern tablet launcher if staged under vendor/aether/AetherHome
 $(call inherit-product-if-exists, device/generic/goldfish/64bitonly/product/aether_home_prebuilt.mk)
 
 # Clean independent AetherOS identity (zero Google/Kemu/MuMu/LDPlayer trademarks)

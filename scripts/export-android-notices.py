@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export AOSP partition NOTICE.xml.gz license notices for AetherOS distributions."""
+"""Export and verify AOSP partition NOTICE.xml.gz license notices for AetherOS distributions."""
 from __future__ import annotations
 
 import argparse
@@ -19,11 +19,26 @@ PARTITIONS = (
     "odm_dlkm",
 )
 
+# Cap decompressed NOTICE.xml size at 64 MiB to protect build hosts from zip bombs (P2-03).
+MAX_NOTICE_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+def read_bounded_gzip(notice_gz: Path, max_bytes: int = MAX_NOTICE_DECOMPRESSED_BYTES) -> bytes:
+    with gzip.open(notice_gz, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(
+            f"Decompressed notice archive {notice_gz} exceeds {max_bytes} byte safety bound"
+        )
+    if not data:
+        raise ValueError(f"Empty decompressed notice archive: {notice_gz}")
+    return data
+
 
 def render_notice_text(notice_gz: Path) -> str:
-    with gzip.open(notice_gz, "rb") as fh:
-        # Strip form-feed characters occasionally embedded in GPL texts.
-        root = ET.fromstring(fh.read().replace(b"\x0c", b"\n"))
+    raw = read_bounded_gzip(notice_gz)
+    # Strip form-feed characters occasionally embedded in GPL texts.
+    root = ET.fromstring(raw.replace(b"\x0c", b"\n"))
     if root.tag != "licenses":
         raise ValueError(f"Unexpected root element in {notice_gz}: {root.tag}")
 
@@ -36,6 +51,8 @@ def render_notice_text(notice_gz: Path) -> str:
             if not cid:
                 raise ValueError(f"file-name missing contentId in {notice_gz}")
             label = "".join(node.itertext()).strip()
+            if not label:
+                raise ValueError(f"Empty file-name entry for contentId={cid} in {notice_gz}")
             lib = node.get("lib")
             if lib:
                 label = f"{label} [{lib}]"
@@ -43,7 +60,10 @@ def render_notice_text(notice_gz: Path) -> str:
         elif node.tag == "file-content":
             if not cid or cid in license_texts:
                 raise ValueError(f"Missing or duplicate contentId in {notice_gz}")
-            license_texts[cid] = "".join(node.itertext()).strip()
+            text = "".join(node.itertext()).strip()
+            if not text:
+                raise ValueError(f"Empty license text for contentId={cid} in {notice_gz}")
+            license_texts[cid] = text
 
     if not license_texts or (file_groups.keys() - license_texts.keys()):
         raise ValueError(f"Incomplete license table in {notice_gz}")
@@ -56,18 +76,26 @@ def render_notice_text(notice_gz: Path) -> str:
 
 
 def export_all(product_dir: Path, out_dir: Path) -> int:
-    if not (product_dir / "system/etc/NOTICE.xml.gz").is_file():
-        raise ValueError(f"Missing system/etc/NOTICE.xml.gz under {product_dir}")
+    for required_part in ("system", "vendor"):
+        if not (product_dir / required_part / "etc/NOTICE.xml.gz").is_file():
+            raise ValueError(
+                f"Missing required {required_part}/etc/NOTICE.xml.gz under {product_dir}"
+            )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     exported: list[str] = []
 
     for part in PARTITIONS:
-        src = product_dir / part / "etc/NOTICE.xml.gz"
+        part_dir = product_dir / part
+        src = part_dir / "etc/NOTICE.xml.gz"
         if src.is_file():
             (out_dir / f"{part}.xml.gz").write_bytes(src.read_bytes())
             (out_dir / f"{part}.txt").write_text(render_notice_text(src), encoding="utf-8")
             exported.append(part)
+        elif part_dir.is_dir() and any(part_dir.iterdir()) and part in ("system", "system_ext", "product", "vendor"):
+            raise ValueError(
+                f"Built partition '{part}' exists at {part_dir} but lacks etc/NOTICE.xml.gz"
+            )
         else:
             for ext in (".xml.gz", ".txt"):
                 (out_dir / f"{part}{ext}").unlink(missing_ok=True)
