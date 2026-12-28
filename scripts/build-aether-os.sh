@@ -151,7 +151,9 @@ fi
 if ! mv "$STAGE_TMP" "$OUT_STAGE"; then
   echo "[aether-os] ERROR: Failed to move staged build into $OUT_STAGE; rolling back..." >&2
   if [ "$MOVED_OLD" -eq 1 ] && [ -e "$STAGE_OLD" ] && [ ! -e "$OUT_STAGE" ]; then
-    mv "$STAGE_OLD" "$OUT_STAGE" || true
+    if ! mv "$STAGE_OLD" "$OUT_STAGE"; then
+      echo "[aether-os] CRITICAL: Rollback restore from $STAGE_OLD to $OUT_STAGE FAILED; previous stage preserved at $STAGE_OLD" >&2
+    fi
   fi
   exit 1
 fi
