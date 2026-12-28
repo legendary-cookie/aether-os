@@ -8,21 +8,33 @@ STRIP=llvm-strip
 
 cd "$TOP"
 
-echo "=== 1. Verify controlled build-output provenance manifest (SHA-256) ==="
+echo "=== 1. Verify closed-set controlled build-output provenance manifest (SHA-256) ==="
 if [ ! -f "$KSRC/KERNEL_SHA256SUMS.txt" ]; then
   echo "ERROR: missing $KSRC/KERNEL_SHA256SUMS.txt; run build-aether-kernel.sh first." >&2
   exit 1
 fi
 (cd "$KSRC" && sha256sum -c --quiet KERNEL_SHA256SUMS.txt)
-echo "Verified controlled build-output SHA-256 manifest: $KSRC/KERNEL_SHA256SUMS.txt"
+
+# Enforce exact closed-set membership: fail closed if ANY unlisted .ko exists in $KSRC (P0-01).
+MANIFEST_KOS="$(awk '$2 ~ /^(gki_modules|goldfish_modules)\/.*\.ko$/ { print $2 }' "$KSRC/KERNEL_SHA256SUMS.txt" | sort)"
+DISK_KOS="$(cd "$KSRC" && find gki_modules goldfish_modules -type f -name '*.ko' | sort)"
+if [ "$MANIFEST_KOS" != "$DISK_KOS" ]; then
+  echo "ERROR: .ko files in $KSRC do not match KERNEL_SHA256SUMS.txt closed set!" >&2
+  diff -u <(printf '%s\n' "$MANIFEST_KOS") <(printf '%s\n' "$DISK_KOS") >&2 || true
+  exit 1
+fi
+UNIQUE_KO_COUNT="$(printf '%s\n' "$MANIFEST_KOS" | grep -c '\.ko$')"
+echo "Verified closed-set SHA-256 manifest ($UNIQUE_KO_COUNT unique .ko modules): $KSRC/KERNEL_SHA256SUMS.txt"
 ls -lh "$KSRC/kernel-ranchu"
 du -sh "$KSRC/gki_modules" "$KSRC/goldfish_modules"
 
-echo "=== 2. Stage stripped .ko modules from verified build output into prebuilts/qemu-kernel/x86_64/6.12 ==="
+echo "=== 2. Stage stripped .ko modules enumerated strictly from manifest into prebuilts/qemu-kernel/x86_64/6.12 ==="
 rm -rf /tmp/aether-ko-stripped
 mkdir -p /tmp/aether-ko-stripped/gki_modules /tmp/aether-ko-stripped/goldfish_modules
-cp "$KSRC/gki_modules/"*.ko /tmp/aether-ko-stripped/gki_modules/
-cp "$KSRC/goldfish_modules/"*.ko /tmp/aether-ko-stripped/goldfish_modules/
+while IFS= read -r rel_ko; do
+  [ -n "$rel_ko" ] || continue
+  cp "$KSRC/$rel_ko" "/tmp/aether-ko-stripped/$rel_ko"
+done <<< "$MANIFEST_KOS"
 $STRIP --strip-debug /tmp/aether-ko-stripped/gki_modules/*.ko /tmp/aether-ko-stripped/goldfish_modules/*.ko
 du -sh /tmp/aether-ko-stripped/gki_modules /tmp/aether-ko-stripped/goldfish_modules
 
@@ -287,7 +299,7 @@ for d in "$OUT/vendor_ramdisk/lib/modules" "$OUT/system_dlkm/lib/modules" "$OUT/
   [ "$bad" -eq 0 ]
   ALL_OK=$((ALL_OK+c))
 done
-echo "SUCCESS! Repacked AetherOS 16 from verified build output 6.12.38-android16-aetheros+ ($ALL_OK staged .ko) with Berberis IR checks ON!"
+echo "SUCCESS! Repacked AetherOS 16 from closed-set verified build output 6.12.38-android16-aetheros+ ($UNIQUE_KO_COUNT unique .ko -> $ALL_OK staged partition placements, incl. 6 GKI modules placed in both vendor_ramdisk and system_dlkm) with Berberis IR checks ON!"
 ls -lh "$OUT/kernel-ranchu" "$OUT/ramdisk-qemu.img" "$OUT/system-qemu.img" "$OUT/vbmeta.img" "$OUT/super.img"
 
 # Regenerate VerifiedBootParams.textproto for newly signed vbmeta.img + system.img

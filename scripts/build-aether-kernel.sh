@@ -65,7 +65,12 @@ checkout_pinned_clean() {
   fi
 }
 
-mkdir -p "$KERNEL_SRC/common-modules" "$KERNEL_OUT" "$STAGE_DIR"
+mkdir -p "$KERNEL_SRC/common-modules" "$STAGE_DIR"
+
+# Start from a fresh controlled build output directory so stale in-tree .ko files from
+# prior builds can NEVER leak into the new build or manifest (P0-01).
+rm -rf "$KERNEL_OUT"
+mkdir -p "$KERNEL_OUT"
 
 checkout_pinned_clean "$COMMON_REPO" "$COMMON_BRANCH" "$COMMON_REV" "$KERNEL_SRC/common"
 checkout_pinned_clean "$VDEV_REPO" "$VDEV_BRANCH" "$VDEV_REV" "$KERNEL_SRC/common-modules/virtual-device"
@@ -74,8 +79,15 @@ echo "[aether-kernel] Verified clean pinned common HEAD: $(git -C "$KERNEL_SRC/c
 echo "[aether-kernel] Verified clean pinned virtual-device HEAD: $(git -C "$KERNEL_SRC/common-modules/virtual-device" rev-parse HEAD)"
 
 cd "$KERNEL_SRC/common"
-if [ -f "$KERNEL_SRC/prebuilt-6.12.config" ]; then
-  cp "$KERNEL_SRC/prebuilt-6.12.config" "$KERNEL_OUT/.config"
+# Default to in-tree gki_defconfig from pinned Kemu-kernel; if an external base config is explicitly
+# requested via AETHER_BASE_CONFIG, enforce its expected SHA-256 via AETHER_BASE_CONFIG_SHA256 (P0-01).
+if [ -n "${AETHER_BASE_CONFIG:-}" ]; then
+  if [ -z "${AETHER_BASE_CONFIG_SHA256:-}" ]; then
+    echo "ERROR: AETHER_BASE_CONFIG requires AETHER_BASE_CONFIG_SHA256 for verifiable config identity." >&2
+    exit 1
+  fi
+  echo "${AETHER_BASE_CONFIG_SHA256}  ${AETHER_BASE_CONFIG}" | sha256sum -c --quiet
+  cp "$AETHER_BASE_CONFIG" "$KERNEL_OUT/.config"
 else
   make O="$KERNEL_OUT" ARCH=x86_64 LLVM=1 gki_defconfig
 fi
