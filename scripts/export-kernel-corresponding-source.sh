@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Deterministic GPLv2 §3 Corresponding Source Archive Builder for AetherOS 16's Linux 6.12.38 Kernel.
+# Hardened GPLv2 §3 Corresponding Source Archive Builder for AetherOS 16's Linux 6.12.38 Kernel.
 #
-# Packages the complete, clean, pinned corresponding source required to reproduce `kernel-ranchu`
-# (`6.12.38-android16-aetheros+`) and all 140 unique `.ko` modules from scratch:
-#   1. `Kemu-kernel` @ 3f901503b7d4751d87915b5566e84ff1bb6b167c (tar.gz)
-#   2. `Kemu-kernel_common-modules_virtual-device` @ 739a8e562144e8d44d4c4ca1b7ff9cb25fd6bcee (tar.gz)
-#   3. Exact kernel `.config` (`provenance/aetheros-6.12.38.config`)
-#   4. Closed-set module inventory (`provenance/local-6.12.38-module-inventory.txt`)
-#   5. Expected binary manifest (`provenance/KERNEL_SHA256SUMS.txt`)
-#   6. Build & repack scripts (`scripts/build-aether-kernel.sh`, `scripts/repack-aetheros-kernel-images.sh`)
-#   7. Upstream `COPYING` (`LICENSE.GPL2`) + `CORRESPONDING_SOURCE_SHA256SUMS.txt`
+# Hardened against Codex Round 7 findings (R7-P1-07, R7-P1-08):
+# - Rejects symlinks on top-level inputs, checkout descendants, and destination paths.
+# - Rejects overlapping ancestry between KERNEL_SRC, OUT_DIR, and REPO_ROOT.
+# - Refuses initializing into existing non-empty non-Git directories and re-verifies clean trees
+#   after checkout (`git status --porcelain` empty + exact 40-char HEAD match).
+# - Verifies `aether-os` REPO_ROOT itself is a clean Git checkout and records its exact commit SHA.
+# - Stages and checksum-verifies the complete bundle inside a fresh private `mktemp -d` directory,
+#   then publishes strictly into a non-symlink, non-overlapping destination without following links.
 #
 # Usage:
 #   bash scripts/export-kernel-corresponding-source.sh <KERNEL_SRC_DIR> <OUT_BUNDLE_DIR>
@@ -36,16 +35,73 @@ reject_symlink_path() {
   logical="$(realpath -s -m "$raw")"
   phys="$(realpath -m "$raw")"
   if [ -L "$raw" ] || [ -L "$logical" ] || [ "$logical" != "$phys" ]; then
-    echo "ERROR: ${label}='$raw' resolves through a symlink; refusing operation." >&2
+    echo "ERROR: ${label}='$raw' resolves through a symlink ('$logical' -> '$phys'); refusing operation." >&2
     exit 1
   fi
 }
 
+reject_overlap() {
+  local label_a="$1"
+  local path_a="$2"
+  local label_b="$3"
+  local path_b="$4"
+  if [ "$path_a" = "$path_b" ]; then
+    echo "ERROR: ${label_a} and ${label_b} must not be identical ('$path_a')." >&2
+    exit 1
+  fi
+  case "$path_b/" in
+    "$path_a/"*) echo "ERROR: ${label_b}='$path_b' must not be inside ${label_a}='$path_a'." >&2; exit 1 ;;
+  esac
+  case "$path_a/" in
+    "$path_b/"*) echo "ERROR: ${label_a}='$path_a' must not be inside ${label_b}='$path_b'." >&2; exit 1 ;;
+  esac
+}
+
+if [ -z "$KERNEL_SRC_RAW" ] || [ -z "$OUT_DIR_RAW" ]; then
+  echo "ERROR: KERNEL_SRC and OUT_DIR must both be non-empty." >&2
+  exit 1
+fi
+
+reject_symlink_path "REPO_ROOT" "$REPO_ROOT"
 reject_symlink_path "KERNEL_SRC" "$KERNEL_SRC_RAW"
 reject_symlink_path "OUT_DIR" "$OUT_DIR_RAW"
 
+REPO_ABS="$(realpath -m "$REPO_ROOT")"
 KERNEL_SRC="$(realpath -m "$KERNEL_SRC_RAW")"
 OUT_DIR="$(realpath -m "$OUT_DIR_RAW")"
+
+reject_overlap "KERNEL_SRC" "$KERNEL_SRC" "OUT_DIR" "$OUT_DIR"
+reject_overlap "REPO_ROOT" "$REPO_ABS" "OUT_DIR" "$OUT_DIR"
+reject_overlap "REPO_ROOT" "$REPO_ABS" "KERNEL_SRC" "$KERNEL_SRC"
+
+# Validate REPO_ROOT is a clean Git checkout so copied scripts/provenance are revision-pinned (R7-P1-08).
+if [ ! -d "$REPO_ABS/.git" ]; then
+  echo "ERROR: aether-os repository root '$REPO_ABS' is not a Git checkout." >&2
+  exit 1
+fi
+if [ -n "$(git -C "$REPO_ABS" status --porcelain)" ]; then
+  echo "ERROR: aether-os repository '$REPO_ABS' has uncommitted changes; refusing non-reproducible export." >&2
+  git -C "$REPO_ABS" status --short >&2
+  exit 1
+fi
+AETHER_OS_REV="$(git -C "$REPO_ABS" rev-parse HEAD)"
+
+# Reject existing non-empty destination or existing symlinked files in OUT_DIR (R7-P1-07).
+if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
+  echo "ERROR: OUT_DIR='$OUT_DIR' exists and is not a directory." >&2
+  exit 1
+fi
+if [ -d "$OUT_DIR" ]; then
+  if [ -n "$(find "$OUT_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    echo "ERROR: OUT_DIR='$OUT_DIR' already exists and is non-empty; supply a fresh empty destination." >&2
+    exit 1
+  fi
+fi
+
+# Validate all checkout descendants against symlinks before touching them (R7-P1-07).
+reject_symlink_path "KERNEL_SRC/common" "$KERNEL_SRC/common"
+reject_symlink_path "KERNEL_SRC/common-modules" "$KERNEL_SRC/common-modules"
+reject_symlink_path "KERNEL_SRC/common-modules/virtual-device" "$KERNEL_SRC/common-modules/virtual-device"
 
 ensure_pinned_clean_repo() {
   local repo_url="$1"
@@ -53,7 +109,18 @@ ensure_pinned_clean_repo() {
   local rev="$3"
   local dest="$4"
 
+  reject_symlink_path "checkout_dest" "$dest"
+  if [ -e "$dest" ] && [ ! -d "$dest" ]; then
+    echo "ERROR: checkout destination '$dest' exists and is not a directory." >&2
+    exit 1
+  fi
+
   if [ ! -d "$dest/.git" ]; then
+    # Refuse initializing Git inside an existing non-empty non-Git directory (R7-P1-08).
+    if [ -d "$dest" ] && [ -n "$(find "$dest" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+      echo "ERROR: existing non-empty directory '$dest' is not a Git repository; refusing checkout." >&2
+      exit 1
+    fi
     mkdir -p "$dest"
     git init "$dest"
     git -C "$dest" remote add origin "$repo_url"
@@ -78,29 +145,57 @@ ensure_pinned_clean_repo() {
     echo "ERROR: expected $rev in $dest, got $actual" >&2
     exit 1
   fi
+  # Re-verify clean working tree AFTER checkout (R7-P1-08).
+  if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+    echo "ERROR: $dest became dirty after checkout; refusing export." >&2
+    exit 1
+  fi
 }
 
-mkdir -p "$KERNEL_SRC/common-modules" "$OUT_DIR"
+mkdir -p "$KERNEL_SRC/common-modules"
 
 ensure_pinned_clean_repo "$COMMON_REPO" "$COMMON_BRANCH" "$COMMON_REV" "$KERNEL_SRC/common"
 ensure_pinned_clean_repo "$VDEV_REPO" "$VDEV_BRANCH" "$VDEV_REV" "$KERNEL_SRC/common-modules/virtual-device"
 
+# Stage everything into a fresh private temporary directory before atomic publication (R7-P1-07).
+OUT_PARENT="$(dirname "$OUT_DIR")"
+reject_symlink_path "OUT_PARENT" "$OUT_PARENT"
+mkdir -p "$OUT_PARENT"
+STAGE_TMP="$(mktemp -d "${OUT_PARENT}/.aether-src-stage.XXXXXX")"
+cleanup_stage() {
+  if [ -n "${STAGE_TMP:-}" ] && [ -d "$STAGE_TMP" ]; then
+    rm -rf "$STAGE_TMP"
+  fi
+}
+trap cleanup_stage EXIT
+
 echo "[gplv2-source] Archiving pinned Kemu-kernel ($COMMON_REV)..."
-git -C "$KERNEL_SRC/common" archive --format=tar.gz --prefix="Kemu-kernel-${COMMON_REV:0:12}/" -o "$OUT_DIR/Kemu-kernel-${COMMON_REV:0:12}.tar.gz" "$COMMON_REV"
+git -C "$KERNEL_SRC/common" archive --format=tar.gz --prefix="Kemu-kernel-${COMMON_REV:0:12}/" -o "$STAGE_TMP/Kemu-kernel-${COMMON_REV:0:12}.tar.gz" "$COMMON_REV"
 
 echo "[gplv2-source] Archiving pinned Kemu-kernel_common-modules_virtual-device ($VDEV_REV)..."
-git -C "$KERNEL_SRC/common-modules/virtual-device" archive --format=tar.gz --prefix="Kemu-virtual-device-${VDEV_REV:0:12}/" -o "$OUT_DIR/Kemu-virtual-device-${VDEV_REV:0:12}.tar.gz" "$VDEV_REV"
+git -C "$KERNEL_SRC/common-modules/virtual-device" archive --format=tar.gz --prefix="Kemu-virtual-device-${VDEV_REV:0:12}/" -o "$STAGE_TMP/Kemu-virtual-device-${VDEV_REV:0:12}.tar.gz" "$VDEV_REV"
 
-cp -f "$KERNEL_SRC/common/COPYING" "$OUT_DIR/LICENSE.GPL2"
-cp -f "$REPO_ROOT/provenance/aetheros-6.12.38.config" "$OUT_DIR/aetheros-6.12.38.config"
-cp -f "$REPO_ROOT/provenance/local-6.12.38-module-inventory.txt" "$OUT_DIR/local-6.12.38-module-inventory.txt"
-cp -f "$REPO_ROOT/provenance/KERNEL_SHA256SUMS.txt" "$OUT_DIR/KERNEL_SHA256SUMS.txt"
-cp -f "$REPO_ROOT/provenance/CORRESPONDING_SOURCE.md" "$OUT_DIR/CORRESPONDING_SOURCE.md"
-cp -f "$REPO_ROOT/scripts/build-aether-kernel.sh" "$OUT_DIR/build-aether-kernel.sh"
-cp -f "$REPO_ROOT/scripts/repack-aetheros-kernel-images.sh" "$OUT_DIR/repack-aetheros-kernel-images.sh"
+cp --no-dereference "$KERNEL_SRC/common/COPYING" "$STAGE_TMP/LICENSE.GPL2"
+cp --no-dereference "$REPO_ABS/provenance/aetheros-6.12.38.config" "$STAGE_TMP/aetheros-6.12.38.config"
+cp --no-dereference "$REPO_ABS/provenance/local-6.12.38-module-inventory.txt" "$STAGE_TMP/local-6.12.38-module-inventory.txt"
+cp --no-dereference "$REPO_ABS/provenance/KERNEL_SHA256SUMS.txt" "$STAGE_TMP/KERNEL_SHA256SUMS.txt"
+cp --no-dereference "$REPO_ABS/provenance/CORRESPONDING_SOURCE.md" "$STAGE_TMP/CORRESPONDING_SOURCE.md"
+cp --no-dereference "$REPO_ABS/scripts/build-aether-kernel.sh" "$STAGE_TMP/build-aether-kernel.sh"
+cp --no-dereference "$REPO_ABS/scripts/repack-aetheros-kernel-images.sh" "$STAGE_TMP/repack-aetheros-kernel-images.sh"
+
+cat > "$STAGE_TMP/BUNDLE_PROVENANCE.json" <<EOF
+{
+  "aether_os_rev": "$AETHER_OS_REV",
+  "common_repo": "$COMMON_REPO",
+  "common_rev": "$COMMON_REV",
+  "virtual_device_repo": "$VDEV_REPO",
+  "virtual_device_rev": "$VDEV_REV",
+  "exported_utc": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+}
+EOF
 
 (
-  cd "$OUT_DIR"
+  cd "$STAGE_TMP"
   sha256sum \
     "Kemu-kernel-${COMMON_REV:0:12}.tar.gz" \
     "Kemu-virtual-device-${VDEV_REV:0:12}.tar.gz" \
@@ -109,10 +204,20 @@ cp -f "$REPO_ROOT/scripts/repack-aetheros-kernel-images.sh" "$OUT_DIR/repack-aet
     "local-6.12.38-module-inventory.txt" \
     "KERNEL_SHA256SUMS.txt" \
     "CORRESPONDING_SOURCE.md" \
+    "BUNDLE_PROVENANCE.json" \
     "build-aether-kernel.sh" \
     "repack-aetheros-kernel-images.sh" \
     > CORRESPONDING_SOURCE_SHA256SUMS.txt
+  sha256sum -c --quiet CORRESPONDING_SOURCE_SHA256SUMS.txt
 )
 
-echo "[gplv2-source] Complete corresponding-source bundle written to: $OUT_DIR"
+# Publish verified staging bundle into OUT_DIR safely (refuse pre-existing links).
+reject_symlink_path "OUT_DIR_publish" "$OUT_DIR"
+if [ -d "$OUT_DIR" ]; then
+  rmdir "$OUT_DIR"
+fi
+mv "$STAGE_TMP" "$OUT_DIR"
+STAGE_TMP=""
+
+echo "[gplv2-source] Complete verified corresponding-source bundle published to: $OUT_DIR"
 echo "[gplv2-source] Verify with: (cd \"$OUT_DIR\" && sha256sum -c CORRESPONDING_SOURCE_SHA256SUMS.txt)"
