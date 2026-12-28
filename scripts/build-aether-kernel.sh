@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Reproducible GPLv2 §3 source build for AetherOS 16's Linux 6.12.38 kernel (`kernel-ranchu`)
+# and all in-tree GKI + out-of-tree Goldfish/virtual-device `.ko` modules (including `virtio_balloon.ko`).
+#
+# Pinned upstream sources (exact 40-character commits; dirty trees are rejected):
+#   - https://github.com/kuloPo/Kemu-kernel (branch kemu-6.12.38, commit 3f901503b7d4751d87915b5566e84ff1bb6b167c)
+#   - https://github.com/kuloPo/Kemu-kernel_common-modules_virtual-device (branch android16-6.12, commit 739a8e562144e8d44d4c4ca1b7ff9cb25fd6bcee)
+#
+# Toolchain: LLVM/Clang 19+ + LLD + libelf-dev + libssl-dev + flex + bison + bc + perl + openssl.
+set -euo pipefail
+
+KERNEL_SRC="${1:-/root/aether-kernel-src}"
+KERNEL_OUT="${2:-/root/aether-kernel-out}"
+STAGE_DIR="${3:-/root/aether-kernel-dist}"
+JOBS="${AETHER_KERNEL_JOBS:-$(nproc)}"
+
+COMMON_REPO="https://github.com/kuloPo/Kemu-kernel.git"
+COMMON_BRANCH="kemu-6.12.38"
+COMMON_REV="3f901503b7d4751d87915b5566e84ff1bb6b167c"
+
+VDEV_REPO="https://github.com/kuloPo/Kemu-kernel_common-modules_virtual-device.git"
+VDEV_BRANCH="android16-6.12"
+VDEV_REV="739a8e562144e8d44d4c4ca1b7ff9cb25fd6bcee"
+
+checkout_pinned_clean() {
+  local repo_url="$1"
+  local branch="$2"
+  local expected_rev="$3"
+  local dest="$4"
+
+  if [ ! -d "$dest/.git" ]; then
+    mkdir -p "$dest"
+    git init "$dest"
+    git -C "$dest" remote add origin "$repo_url"
+    if ! git -C "$dest" fetch --depth=1 origin "$expected_rev"; then
+      git -C "$dest" fetch origin "$branch"
+    fi
+    git -C "$dest" checkout --detach "$expected_rev"
+  else
+    # Fail closed on local modifications or untracked build contamination (P0-01).
+    if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+      echo "ERROR: source repository at $dest is dirty; refusing non-reproducible kernel build." >&2
+      git -C "$dest" status --short >&2
+      exit 1
+    fi
+    local cur_rev
+    cur_rev="$(git -C "$dest" rev-parse HEAD)"
+    if [ "$cur_rev" != "$expected_rev" ]; then
+      if ! git -C "$dest" cat-file -e "${expected_rev}^{commit}" 2>/dev/null; then
+        git -C "$dest" fetch --depth=1 origin "$expected_rev" || git -C "$dest" fetch origin "$branch"
+      fi
+      git -C "$dest" checkout --detach "$expected_rev"
+    fi
+  fi
+
+  local actual_rev
+  actual_rev="$(git -C "$dest" rev-parse HEAD)"
+  if [ "$actual_rev" != "$expected_rev" ]; then
+    echo "ERROR: expected pinned commit $expected_rev in $dest, got $actual_rev" >&2
+    exit 1
+  fi
+  if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+    echo "ERROR: repository $dest became dirty after checkout" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "$KERNEL_SRC/common-modules" "$KERNEL_OUT" "$STAGE_DIR"
+
+checkout_pinned_clean "$COMMON_REPO" "$COMMON_BRANCH" "$COMMON_REV" "$KERNEL_SRC/common"
+checkout_pinned_clean "$VDEV_REPO" "$VDEV_BRANCH" "$VDEV_REV" "$KERNEL_SRC/common-modules/virtual-device"
+
+echo "[aether-kernel] Verified clean pinned common HEAD: $(git -C "$KERNEL_SRC/common" rev-parse HEAD)"
+echo "[aether-kernel] Verified clean pinned virtual-device HEAD: $(git -C "$KERNEL_SRC/common-modules/virtual-device" rev-parse HEAD)"
+
+cd "$KERNEL_SRC/common"
+if [ -f "$KERNEL_SRC/prebuilt-6.12.config" ]; then
+  cp "$KERNEL_SRC/prebuilt-6.12.config" "$KERNEL_OUT/.config"
+else
+  make O="$KERNEL_OUT" ARCH=x86_64 LLVM=1 gki_defconfig
+fi
+
+./scripts/kconfig/merge_config.sh -m -O "$KERNEL_OUT" \
+  "$KERNEL_OUT/.config" \
+  "$KERNEL_SRC/common-modules/virtual-device/virtual_device_core.fragment" \
+  "$KERNEL_SRC/common-modules/virtual-device/virtual_device.fragment"
+
+./scripts/config --file "$KERNEL_OUT/.config" \
+  --set-str LOCALVERSION "-android16-aetheros" \
+  --disable LOCALVERSION_AUTO \
+  --disable WERROR \
+  --disable DEBUG_INFO_BTF \
+  --disable DEBUG_INFO_BTF_MODULES \
+  --disable DEBUG_INFO_DWARF5 \
+  --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+  --enable DEBUG_INFO_NONE \
+  --disable MODULE_SIG_ALL \
+  --disable MODULE_SIG_FORCE \
+  --module VIRTIO_BALLOON \
+  --module DRM_VIRTIO_GPU \
+  --module VIRTIO_NET \
+  --module VIRTIO_INPUT \
+  --module SND_VIRTIO \
+  --module HW_RANDOM_VIRTIO \
+  --module BATTERY_GOLDFISH \
+  --module VIRTIO_PMEM \
+  --module DMABUF_HEAPS_SYSTEM \
+  --module VIRT_WIFI \
+  --module CPUFREQ_DUMMY \
+  --module MAC80211_HWSIM \
+  --module SND_ALOOP
+
+make O="$KERNEL_OUT" ARCH=x86_64 LLVM=1 olddefconfig
+make O="$KERNEL_OUT" ARCH=x86_64 LLVM=1 -j"$JOBS" bzImage modules
+
+# Out-of-tree Goldfish & virtual-device drivers
+rm -rf "$KERNEL_OUT/oot-goldfish" "$KERNEL_OUT/oot-v4l2" "$KERNEL_OUT/oot-vkms"
+mkdir -p "$KERNEL_OUT/oot-goldfish" "$KERNEL_OUT/oot-v4l2" "$KERNEL_OUT/oot-vkms"
+cp "$KERNEL_SRC/common-modules/virtual-device/goldfish_drivers/"* "$KERNEL_OUT/oot-goldfish/"
+cat > "$KERNEL_OUT/oot-goldfish/Kbuild" <<EOF
+obj-m += goldfish_address_space.o goldfish_pipe.o goldfish_sync.o
+ccflags-y += -I$KERNEL_SRC/common-modules/virtual-device/uapi
+EOF
+make -C "$KERNEL_OUT" M="$KERNEL_OUT/oot-goldfish" ARCH=x86_64 LLVM=1 -j"$JOBS" modules
+
+cp "$KERNEL_SRC/common-modules/virtual-device/v4l2loopback/"* "$KERNEL_OUT/oot-v4l2/"
+cat > "$KERNEL_OUT/oot-v4l2/Kbuild" <<'EOF'
+obj-m += v4l2loopback.o
+EOF
+make -C "$KERNEL_OUT" M="$KERNEL_OUT/oot-v4l2" ARCH=x86_64 LLVM=1 -j"$JOBS" modules
+
+cp -r "$KERNEL_SRC/common-modules/virtual-device/vkms/"* "$KERNEL_OUT/oot-vkms/"
+cat > "$KERNEL_OUT/oot-vkms/Kbuild" <<'EOF'
+vkms-y := vkms_drv.o vkms_plane.o vkms_output.o vkms_crtc.o vkms_composer.o vkms_writeback.o vkms_formats.o vkms_connector.o vkms_config.o vkms_configfs.o
+obj-m += vkms.o
+EOF
+make -C "$KERNEL_OUT" M="$KERNEL_OUT/oot-vkms" ARCH=x86_64 LLVM=1 -j"$JOBS" modules
+
+# Stage controlled build outputs cleanly (kernel image, config, license, ALL in-tree & out-of-tree .ko modules)
+rm -rf "$STAGE_DIR/gki_modules" "$STAGE_DIR/goldfish_modules"
+mkdir -p "$STAGE_DIR/gki_modules" "$STAGE_DIR/goldfish_modules"
+
+cp -f "$KERNEL_OUT/arch/x86/boot/bzImage" "$STAGE_DIR/kernel-ranchu"
+cp -f "$KERNEL_OUT/.config" "$STAGE_DIR/aetheros-6.12.38.config"
+cp -f "$KERNEL_SRC/common/COPYING" "$STAGE_DIR/LICENSE.GPL2"
+
+# Separate virtual-device/goldfish modules from GKI modules directly from the controlled build output
+OOT_DIRS=("$KERNEL_OUT/oot-goldfish" "$KERNEL_OUT/oot-v4l2" "$KERNEL_OUT/oot-vkms")
+for d in "${OOT_DIRS[@]}"; do
+  find "$d" -maxdepth 2 -name '*.ko' -exec cp -f {} "$STAGE_DIR/goldfish_modules/" \;
+done
+
+# Copy in-tree modules, routing goldfish/virtio-device modules to goldfish_modules and remaining to gki_modules
+while IFS= read -r -d '' ko; do
+  bn="$(basename "$ko")"
+  case "$bn" in
+    *goldfish*|virtio_dma_buf.ko|virtio-rng.ko|virtio_gpu.ko|virtio_input.ko|virtio_net.ko|virtio_snd.ko|virtio_pmem.ko|virt_wifi.ko|mac80211_hwsim.ko|snd-aloop.ko|dummy-cpufreq.ko)
+      cp -f "$ko" "$STAGE_DIR/goldfish_modules/$bn"
+      ;;
+    *)
+      cp -f "$ko" "$STAGE_DIR/gki_modules/$bn"
+      ;;
+  esac
+done < <(find "$KERNEL_OUT" -path "$KERNEL_OUT/oot-*" -prune -o -name '*.ko' -print0)
+
+# Generate deterministic provenance SHA-256 manifest from controlled build outputs (P0-01)
+(
+  cd "$STAGE_DIR"
+  {
+    sha256sum kernel-ranchu aetheros-6.12.38.config LICENSE.GPL2
+    find gki_modules goldfish_modules -type f -name '*.ko' | sort | xargs sha256sum
+  } > KERNEL_SHA256SUMS.txt
+)
+
+KREL="$(cat "$KERNEL_OUT/include/config/kernel.release")"
+CLANG_VER="$(clang --version | head -n 1)"
+GKI_COUNT="$(find "$STAGE_DIR/gki_modules" -name '*.ko' | wc -l)"
+GF_COUNT="$(find "$STAGE_DIR/goldfish_modules" -name '*.ko' | wc -l)"
+cat > "$STAGE_DIR/KERNEL_PROVENANCE.json" <<EOF
+{
+  "kernel_release": "$KREL",
+  "common_repo": "$COMMON_REPO",
+  "common_rev": "$COMMON_REV",
+  "virtual_device_repo": "$VDEV_REPO",
+  "virtual_device_rev": "$VDEV_REV",
+  "clean_tree_verified": true,
+  "compiler": "$CLANG_VER",
+  "gki_module_count": $GKI_COUNT,
+  "goldfish_module_count": $GF_COUNT,
+  "sha256_manifest": "KERNEL_SHA256SUMS.txt",
+  "built_utc": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+}
+EOF
+
+echo "[aether-kernel] Built $KREL -> $STAGE_DIR/kernel-ranchu (gki_ko=$GKI_COUNT, goldfish_ko=$GF_COUNT)"
+echo "[aether-kernel] Wrote provenance manifest: $STAGE_DIR/KERNEL_SHA256SUMS.txt"
