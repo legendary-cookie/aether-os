@@ -67,10 +67,53 @@ checkout_pinned_clean() {
 
 mkdir -p "$KERNEL_SRC/common-modules" "$STAGE_DIR"
 
+# Refuse destructive rm -rf on unsafe, overlapping, or non-dedicated KERNEL_OUT directories (R3-P1-01).
+validate_safe_output_dir() {
+  local target_raw="$1"
+  local src_raw="$2"
+  local stage_raw="$3"
+  local marker=".aether-kernel-out-marker"
+
+  if [ -z "$target_raw" ] || [ "$target_raw" = "/" ]; then
+    echo "ERROR: KERNEL_OUT must be a non-empty dedicated output path (got '$target_raw')." >&2
+    exit 1
+  fi
+  local target src stage home_abs
+  target="$(realpath -m "$target_raw")"
+  src="$(realpath -m "$src_raw")"
+  stage="$(realpath -m "$stage_raw")"
+  home_abs="$(realpath -m "${HOME:-/root}")"
+
+  if [ "$target" = "/" ] || [ "$target" = "$home_abs" ] || [ "$target" = "$src" ] || [ "$target" = "$stage" ]; then
+    echo "ERROR: refusing to wipe unsafe/overlapping KERNEL_OUT='$target'." >&2
+    exit 1
+  fi
+  case "$src/" in
+    "$target/"*) echo "ERROR: KERNEL_OUT='$target' is a parent of KERNEL_SRC='$src'." >&2; exit 1 ;;
+  esac
+  case "$target/" in
+    "$src/"*) echo "ERROR: KERNEL_OUT='$target' is inside KERNEL_SRC='$src'." >&2; exit 1 ;;
+  esac
+  case "$stage/" in
+    "$target/"*) echo "ERROR: KERNEL_OUT='$target' is a parent of STAGE_DIR='$stage'." >&2; exit 1 ;;
+  esac
+  if [ -e "$target/.git" ]; then
+    echo "ERROR: KERNEL_OUT='$target' contains a .git repository; refusing wipe." >&2
+    exit 1
+  fi
+  if [ -d "$target" ] && [ -n "$(ls -A "$target" 2>/dev/null)" ] && [ ! -f "$target/$marker" ]; then
+    echo "ERROR: existing non-empty KERNEL_OUT='$target' lacks $marker; refusing wipe of unknown directory." >&2
+    exit 1
+  fi
+}
+
+validate_safe_output_dir "$KERNEL_OUT" "$KERNEL_SRC" "$STAGE_DIR"
+
 # Start from a fresh controlled build output directory so stale in-tree .ko files from
 # prior builds can NEVER leak into the new build or manifest (P0-01).
 rm -rf "$KERNEL_OUT"
 mkdir -p "$KERNEL_OUT"
+: > "$KERNEL_OUT/.aether-kernel-out-marker"
 
 checkout_pinned_clean "$COMMON_REPO" "$COMMON_BRANCH" "$COMMON_REV" "$KERNEL_SRC/common"
 checkout_pinned_clean "$VDEV_REPO" "$VDEV_BRANCH" "$VDEV_REV" "$KERNEL_SRC/common-modules/virtual-device"

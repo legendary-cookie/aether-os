@@ -15,6 +15,18 @@ if [ ! -f "$KSRC/KERNEL_SHA256SUMS.txt" ]; then
 fi
 (cd "$KSRC" && sha256sum -c --quiet KERNEL_SHA256SUMS.txt)
 
+# Expected closed-set kernel module inventory & partition placement counts (P0-01).
+# Defaults match the verified AetherOS 16 Linux 6.12.38 build (96 GKI + 44 Goldfish = 140 unique;
+# 8 vendor_ramdisk + 96 system_dlkm + 42 vendor = 146 staged placements, with 6 GKI virtio modules
+# shared between vendor_ramdisk and system_dlkm).
+EXPECTED_GKI_MODULES="${AETHER_EXPECTED_GKI_MODULES:-96}"
+EXPECTED_GOLDFISH_MODULES="${AETHER_EXPECTED_GOLDFISH_MODULES:-44}"
+EXPECTED_UNIQUE_MODULES="${AETHER_EXPECTED_UNIQUE_MODULES:-140}"
+EXPECTED_RAMDISK_MODULES="${AETHER_EXPECTED_RAMDISK_MODULES:-8}"
+EXPECTED_SYSTEM_DLKM_MODULES="${AETHER_EXPECTED_SYSTEM_DLKM_MODULES:-96}"
+EXPECTED_VENDOR_MODULES="${AETHER_EXPECTED_VENDOR_MODULES:-42}"
+EXPECTED_TOTAL_PLACEMENTS="${AETHER_EXPECTED_TOTAL_PLACEMENTS:-146}"
+
 # Enforce exact closed-set membership: fail closed if ANY unlisted .ko exists in $KSRC (P0-01).
 MANIFEST_KOS="$(awk '$2 ~ /^(gki_modules|goldfish_modules)\/.*\.ko$/ { print $2 }' "$KSRC/KERNEL_SHA256SUMS.txt" | sort)"
 DISK_KOS="$(cd "$KSRC" && find gki_modules goldfish_modules -type f -name '*.ko' | sort)"
@@ -23,25 +35,44 @@ if [ "$MANIFEST_KOS" != "$DISK_KOS" ]; then
   diff -u <(printf '%s\n' "$MANIFEST_KOS") <(printf '%s\n' "$DISK_KOS") >&2 || true
   exit 1
 fi
-UNIQUE_KO_COUNT="$(printf '%s\n' "$MANIFEST_KOS" | grep -c '\.ko$')"
-echo "Verified closed-set SHA-256 manifest ($UNIQUE_KO_COUNT unique .ko modules): $KSRC/KERNEL_SHA256SUMS.txt"
+
+GKI_REL_KOS=()
+GF_REL_KOS=()
+while IFS= read -r rel_ko; do
+  [ -n "$rel_ko" ] || continue
+  case "$rel_ko" in
+    gki_modules/*.ko) GKI_REL_KOS+=("$rel_ko") ;;
+    goldfish_modules/*.ko) GF_REL_KOS+=("$rel_ko") ;;
+    *) echo "ERROR: unexpected manifest .ko path: $rel_ko" >&2; exit 1 ;;
+  esac
+done <<< "$MANIFEST_KOS"
+
+GKI_COUNT="${#GKI_REL_KOS[@]}"
+GF_COUNT="${#GF_REL_KOS[@]}"
+UNIQUE_KO_COUNT=$((GKI_COUNT + GF_COUNT))
+if [ "$GKI_COUNT" -ne "$EXPECTED_GKI_MODULES" ] || [ "$GF_COUNT" -ne "$EXPECTED_GOLDFISH_MODULES" ] || [ "$UNIQUE_KO_COUNT" -ne "$EXPECTED_UNIQUE_MODULES" ]; then
+  echo "ERROR: module inventory mismatch: got gki=$GKI_COUNT goldfish=$GF_COUNT unique=$UNIQUE_KO_COUNT, expected gki=$EXPECTED_GKI_MODULES goldfish=$EXPECTED_GOLDFISH_MODULES unique=$EXPECTED_UNIQUE_MODULES" >&2
+  exit 1
+fi
+echo "Verified closed-set SHA-256 manifest ($GKI_COUNT GKI + $GF_COUNT Goldfish = $UNIQUE_KO_COUNT unique .ko modules): $KSRC/KERNEL_SHA256SUMS.txt"
 ls -lh "$KSRC/kernel-ranchu"
 du -sh "$KSRC/gki_modules" "$KSRC/goldfish_modules"
 
 echo "=== 2. Stage stripped .ko modules enumerated strictly from manifest into prebuilts/qemu-kernel/x86_64/6.12 ==="
 rm -rf /tmp/aether-ko-stripped
 mkdir -p /tmp/aether-ko-stripped/gki_modules /tmp/aether-ko-stripped/goldfish_modules
-while IFS= read -r rel_ko; do
-  [ -n "$rel_ko" ] || continue
+STRIPPED_ALL=()
+for rel_ko in "${GKI_REL_KOS[@]}" "${GF_REL_KOS[@]}"; do
   cp "$KSRC/$rel_ko" "/tmp/aether-ko-stripped/$rel_ko"
-done <<< "$MANIFEST_KOS"
-$STRIP --strip-debug /tmp/aether-ko-stripped/gki_modules/*.ko /tmp/aether-ko-stripped/goldfish_modules/*.ko
+  STRIPPED_ALL+=("/tmp/aether-ko-stripped/$rel_ko")
+done
+$STRIP --strip-debug "${STRIPPED_ALL[@]}"
 du -sh /tmp/aether-ko-stripped/gki_modules /tmp/aether-ko-stripped/goldfish_modules
 
 # ABI sanity check only (vermagic confirms kernel ABI match; source provenance is enforced by KERNEL_SHA256SUMS.txt above)
 BAD=0
 TOTAL=0
-for f in /tmp/aether-ko-stripped/gki_modules/*.ko /tmp/aether-ko-stripped/goldfish_modules/*.ko; do
+for f in "${STRIPPED_ALL[@]}"; do
   TOTAL=$((TOTAL+1))
   vm=$(modinfo -F vermagic "$f" 2>/dev/null || true)
   if [[ "$vm" != 6.12.38-android16-aetheros+* ]]; then
@@ -51,12 +82,23 @@ for f in /tmp/aether-ko-stripped/gki_modules/*.ko /tmp/aether-ko-stripped/goldfi
 done
 echo "ABI sanity-checked $TOTAL stripped .ko modules (bad_vermagic=$BAD)"
 [ "$BAD" -eq 0 ]
+[ "$TOTAL" -eq "$EXPECTED_UNIQUE_MODULES" ]
 
-# Update prebuilts dir cleanly with stripped modules too
-rm -f "$TOP/prebuilts/qemu-kernel/x86_64/6.12/gki_modules/"*.ko "$TOP/prebuilts/qemu-kernel/x86_64/6.12/goldfish_modules/"*.ko
-cp /tmp/aether-ko-stripped/gki_modules/*.ko "$TOP/prebuilts/qemu-kernel/x86_64/6.12/gki_modules/"
-cp /tmp/aether-ko-stripped/goldfish_modules/*.ko "$TOP/prebuilts/qemu-kernel/x86_64/6.12/goldfish_modules/"
-cp "$KSRC/kernel-ranchu" "$TOP/prebuilts/qemu-kernel/x86_64/6.12/kernel-qemu2"
+# Update prebuilts dir cleanly with manifest-enumerated stripped modules only (zero wildcard copies, P0-01)
+PREBUILT_KDIR="$TOP/prebuilts/qemu-kernel/x86_64/6.12"
+rm -rf "$PREBUILT_KDIR/gki_modules" "$PREBUILT_KDIR/goldfish_modules"
+mkdir -p "$PREBUILT_KDIR/gki_modules" "$PREBUILT_KDIR/goldfish_modules"
+PREBUILT_GKI_KOS=()
+PREBUILT_GF_KOS=()
+for rel_ko in "${GKI_REL_KOS[@]}"; do
+  cp "/tmp/aether-ko-stripped/$rel_ko" "$PREBUILT_KDIR/$rel_ko"
+  PREBUILT_GKI_KOS+=("$PREBUILT_KDIR/$rel_ko")
+done
+for rel_ko in "${GF_REL_KOS[@]}"; do
+  cp "/tmp/aether-ko-stripped/$rel_ko" "$PREBUILT_KDIR/$rel_ko"
+  PREBUILT_GF_KOS+=("$PREBUILT_KDIR/$rel_ko")
+done
+cp "$KSRC/kernel-ranchu" "$PREBUILT_KDIR/kernel-qemu2"
 cp "$KSRC/kernel-ranchu" "$OUT/kernel-ranchu"
 
 echo "=== 3. Rebuild vendor_ramdisk (8 source-built .ko) + vendor_boot.img + ramdisk-qemu.img ==="
@@ -104,17 +146,18 @@ out/host/linux-x86/bin/avbtool add_hash_footer \
 cat "$OUT/ramdisk.img" "$OUT/obj/PACKAGING/vendor_boot_intermediates/vendor_ramdisk.cpio.lz4" > "$OUT/ramdisk-qemu.img"
 echo "Built ramdisk-qemu.img ($(stat -c %s "$OUT/ramdisk-qemu.img") bytes)"
 
-echo "=== 4. Rebuild system_dlkm.img (96 source-built GKI .ko including virtio_balloon.ko) ==="
+echo "=== 4. Rebuild system_dlkm.img (${EXPECTED_SYSTEM_DLKM_MODULES} source-built GKI .ko including virtio_balloon.ko) ==="
 DEP_SYS="$OUT/obj/PACKAGING/depmod_SYSTEM_intermediates"
 rm -rf "$DEP_SYS"
 mkdir -p "$DEP_SYS/lib/modules/0.0/system/lib/modules"
-cp prebuilts/qemu-kernel/x86_64/6.12/gki_modules/*.ko "$DEP_SYS/lib/modules/0.0/system/lib/modules/"
+cp "${PREBUILT_GKI_KOS[@]}" "$DEP_SYS/lib/modules/0.0/system/lib/modules/"
 : > "$DEP_SYS/lib/modules/0.0/modules.load"
 out/host/linux-x86/bin/depmod -b "$DEP_SYS" 0.0
 sed -i.tmp -e 's|\([^: ]*lib/modules/[^: ]*\)|/\1|g' "$DEP_SYS/lib/modules/0.0/modules.dep"
 
-rm -f "$OUT/system_dlkm/lib/modules/"*.ko
-cp prebuilts/qemu-kernel/x86_64/6.12/gki_modules/*.ko "$OUT/system_dlkm/lib/modules/"
+rm -rf "$OUT/system_dlkm/lib/modules"
+mkdir -p "$OUT/system_dlkm/lib/modules"
+cp "${PREBUILT_GKI_KOS[@]}" "$OUT/system_dlkm/lib/modules/"
 cp "$DEP_SYS/lib/modules/0.0/modules.dep" "$DEP_SYS/lib/modules/0.0/modules.alias" "$DEP_SYS/lib/modules/0.0/modules.softdep" "$DEP_SYS/lib/modules/0.0/modules.load" "$OUT/system_dlkm/lib/modules/"
 
 # Remove optional rust_binder.ko from system_dlkm file_list if present; ensure virtio_balloon.ko is listed
@@ -150,24 +193,31 @@ PATH="out/host/linux-x86/bin/:system/extras/ext4_utils/:$PATH" \
   "$OUT/system"
 echo "Built system_dlkm.img ($(stat -c %s "$OUT/system_dlkm.img") bytes)"
 
-echo "=== 5. Rebuild vendor.img (44 source-built goldfish/virtual-device .ko) ==="
+echo "=== 5. Rebuild vendor.img (${EXPECTED_VENDOR_MODULES} source-built goldfish/virtual-device .ko) ==="
 DEP_VND="$OUT/obj/PACKAGING/depmod_VENDOR_intermediates"
 rm -rf "$DEP_VND"
 mkdir -p "$DEP_VND/lib/modules/0.0/vendor/lib/modules" "$DEP_VND/lib/modules/0.0/system/lib/modules"
-# Copy all vendor goldfish_modules EXCEPT the 2 already in vendor_ramdisk (virtio_dma_buf.ko, virtio-rng.ko)
-for ko in prebuilts/qemu-kernel/x86_64/6.12/goldfish_modules/*.ko; do
+# Copy manifest-enumerated vendor goldfish_modules EXCEPT the 2 already in vendor_ramdisk (virtio_dma_buf.ko, virtio-rng.ko)
+VENDOR_KOS=()
+for ko in "${PREBUILT_GF_KOS[@]}"; do
   bn=$(basename "$ko")
   if [[ "$bn" != "virtio_dma_buf.ko" && "$bn" != "virtio-rng.ko" ]]; then
-    cp "$ko" "$DEP_VND/lib/modules/0.0/vendor/lib/modules/"
+    cp "$ko" "$DEP_VND/lib/modules/0.0/vendor/lib/modules/$bn"
+    VENDOR_KOS+=("$DEP_VND/lib/modules/0.0/vendor/lib/modules/$bn")
   fi
 done
-basename -a "$DEP_VND/lib/modules/0.0/vendor/lib/modules/"*.ko > "$DEP_VND/lib/modules/0.0/modules.load"
-cp prebuilts/qemu-kernel/x86_64/6.12/gki_modules/*.ko "$DEP_VND/lib/modules/0.0/system/lib/modules/"
+if [ "${#VENDOR_KOS[@]}" -ne "$EXPECTED_VENDOR_MODULES" ]; then
+  echo "ERROR: vendor module count mismatch: got ${#VENDOR_KOS[@]}, expected $EXPECTED_VENDOR_MODULES" >&2
+  exit 1
+fi
+basename -a "${VENDOR_KOS[@]}" > "$DEP_VND/lib/modules/0.0/modules.load"
+cp "${PREBUILT_GKI_KOS[@]}" "$DEP_VND/lib/modules/0.0/system/lib/modules/"
 out/host/linux-x86/bin/depmod -b "$DEP_VND" 0.0
 sed -i.tmp -e 's|\([^: ]*lib/modules/[^: ]*\)|/\1|g' "$DEP_VND/lib/modules/0.0/modules.dep"
 
-rm -f "$OUT/vendor/lib/modules/"*.ko
-cp "$DEP_VND/lib/modules/0.0/vendor/lib/modules/"*.ko "$OUT/vendor/lib/modules/"
+rm -rf "$OUT/vendor/lib/modules"
+mkdir -p "$OUT/vendor/lib/modules"
+cp "${VENDOR_KOS[@]}" "$OUT/vendor/lib/modules/"
 cp "$DEP_VND/lib/modules/0.0/modules.dep" "$DEP_VND/lib/modules/0.0/modules.alias" "$DEP_VND/lib/modules/0.0/modules.softdep" "$DEP_VND/lib/modules/0.0/modules.load" "$OUT/vendor/lib/modules/"
 
 VND_FL="$OUT/obj/PACKAGING/vendor_intermediates/file_list.txt"
@@ -290,16 +340,36 @@ SGDISK=out/host/linux-x86/bin/sgdisk SIMG2IMG=out/host/linux-x86/bin/simg2img \
   -i "$OUT/system-qemu-config.txt" \
   -o "$OUT/system-qemu.img"
 
-echo "=== 8. Final ABI sanity check of all .ko vermagic in staged partitions ==="
-ALL_OK=0
-for d in "$OUT/vendor_ramdisk/lib/modules" "$OUT/system_dlkm/lib/modules" "$OUT/vendor/lib/modules"; do
-  c=$(ls "$d"/*.ko 2>/dev/null | wc -l)
-  bad=$(for f in "$d"/*.ko; do vm=$(modinfo -F vermagic "$f" 2>/dev/null); [[ "$vm" == 6.12.38-android16-aetheros+* ]] || echo "$f:$vm"; done | wc -l)
-  echo "  $d: $c .ko modules, mismatched_vermagic=$bad"
-  [ "$bad" -eq 0 ]
-  ALL_OK=$((ALL_OK+c))
-done
-echo "SUCCESS! Repacked AetherOS 16 from closed-set verified build output 6.12.38-android16-aetheros+ ($UNIQUE_KO_COUNT unique .ko -> $ALL_OK staged partition placements, incl. 6 GKI modules placed in both vendor_ramdisk and system_dlkm) with Berberis IR checks ON!"
+echo "=== 8. Final closed-set inventory & ABI sanity check of all .ko in staged partitions ==="
+check_partition_modules() {
+  local dir="$1"
+  local expected_count="$2"
+  local count=0
+  local bad=0
+  while IFS= read -r -d '' f; do
+    count=$((count + 1))
+    vm=$(modinfo -F vermagic "$f" 2>/dev/null || true)
+    if [[ "$vm" != 6.12.38-android16-aetheros+* ]]; then
+      echo "BAD VERMAGIC: $f -> $vm" >&2
+      bad=$((bad + 1))
+    fi
+  done < <(find "$dir" -maxdepth 1 -type f -name '*.ko' -print0)
+  echo "  $dir: $count .ko modules (expected=$expected_count), mismatched_vermagic=$bad"
+  if [ "$bad" -ne 0 ] || [ "$count" -ne "$expected_count" ]; then
+    echo "ERROR: partition module check failed for $dir (got=$count expected=$expected_count bad_vermagic=$bad)" >&2
+    exit 1
+  fi
+}
+
+check_partition_modules "$OUT/vendor_ramdisk/lib/modules" "$EXPECTED_RAMDISK_MODULES"
+check_partition_modules "$OUT/system_dlkm/lib/modules" "$EXPECTED_SYSTEM_DLKM_MODULES"
+check_partition_modules "$OUT/vendor/lib/modules" "$EXPECTED_VENDOR_MODULES"
+ALL_OK=$((EXPECTED_RAMDISK_MODULES + EXPECTED_SYSTEM_DLKM_MODULES + EXPECTED_VENDOR_MODULES))
+if [ "$ALL_OK" -ne "$EXPECTED_TOTAL_PLACEMENTS" ]; then
+  echo "ERROR: total placement count $ALL_OK != expected $EXPECTED_TOTAL_PLACEMENTS" >&2
+  exit 1
+fi
+echo "SUCCESS! Repacked AetherOS 16 from closed-set verified build output 6.12.38-android16-aetheros+ ($UNIQUE_KO_COUNT unique .ko -> $ALL_OK staged partition placements: $EXPECTED_RAMDISK_MODULES vendor_ramdisk + $EXPECTED_SYSTEM_DLKM_MODULES system_dlkm + $EXPECTED_VENDOR_MODULES vendor, incl. 6 GKI modules shared between vendor_ramdisk and system_dlkm) with Berberis IR checks ON!"
 ls -lh "$OUT/kernel-ranchu" "$OUT/ramdisk-qemu.img" "$OUT/system-qemu.img" "$OUT/vbmeta.img" "$OUT/super.img"
 
 # Regenerate VerifiedBootParams.textproto for newly signed vbmeta.img + system.img
