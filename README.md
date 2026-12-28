@@ -4,8 +4,8 @@
 
 ## Key Capabilities
 
-- **Open-Source Digitalis ARM64 Translation (`Apache-2.0`):** Integrates `DigitalisX64` Berberis ARM64→x86_64 (`libberberis_arm64.so` + 21 proxy libraries) — zero proprietary Google `libndk_translation.so`. Berberis IR validation remains enabled by default for release translator safety (`AETHER_BERBERIS_DISABLE_IR_CHECK=true` available as an opt-in profiling flag).
-  - Verified host unit tests on Ryzen 7 9700X: **3,802 passed / 3,806 run (0 failed, 4 skipped)**; 14,980 MIPS int, 10,287 MIPS NEON, 104,832 AdvSIMD differential pairs all match.
+- **Open-Source Digitalis ARM64 Translation (`Apache-2.0`):** Integrates `DigitalisX64` Berberis ARM64→x86_64 (`libberberis_arm64.so` + 21 proxy libraries) — zero proprietary Google `libndk_translation.so`. *(Honest disclosure: upstream `frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk` currently sets `ro.berberis.flags=disable-ir-check` in staged `build.prop`; tracked for override cleanup.)*
+  - Verified host unit tests on Ryzen 7 9700X (`digitalis_host_tests.log`): **3,802 passed / 3,806 run (0 failed, 4 skipped)**; **16,237.0 MIPS** integer, **10,520.9 MIPS** NEON, 104,832 AdvSIMD differential pairs all match.
 - **ANGLE-on-Vulkan Default (`ro.hardware.egl=angle`, OpenGL ES 3.2):** Routes guest GLES through ANGLE into guest Vulkan → host `gfxstream` VkDecoder for conformance across AMD, NVIDIA, and Intel GPUs.
 - **Guest Free-Page Memory Reclamation (`virtio_balloon`):** Automatically loads `virtio_balloon.ko` at boot completion (`init.ranchu.rc`) so Windows `aether-vm-x86_64.exe` reclaims idle guest memory back to the host OS.
 - **Modern Tablet Launcher (`AetherHome`):** Optional clean prebuilt staging while preserving stock AOSP Launcher3 fallback.

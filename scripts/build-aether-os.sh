@@ -141,12 +141,20 @@ cp "$AOSP_SRC/out/digitalis_host_tests.log" "$STAGE_TMP/digitalis_host_tests.log
   find . -maxdepth 3 -type f ! -name 'SHA256SUMS.txt' | sort | sed 's|^\./||' | xargs sha256sum > SHA256SUMS.txt
 )
 
-# Atomic directory swap into $OUT_STAGE
+# Atomic directory swap into $OUT_STAGE with automatic rollback if second move fails (P1-08)
 rm -rf "$STAGE_OLD"
+MOVED_OLD=0
 if [ -e "$OUT_STAGE" ]; then
   mv "$OUT_STAGE" "$STAGE_OLD"
+  MOVED_OLD=1
 fi
-mv "$STAGE_TMP" "$OUT_STAGE"
+if ! mv "$STAGE_TMP" "$OUT_STAGE"; then
+  echo "[aether-os] ERROR: Failed to move staged build into $OUT_STAGE; rolling back..." >&2
+  if [ "$MOVED_OLD" -eq 1 ] && [ -e "$STAGE_OLD" ] && [ ! -e "$OUT_STAGE" ]; then
+    mv "$STAGE_OLD" "$OUT_STAGE" || true
+  fi
+  exit 1
+fi
 rm -rf "$STAGE_OLD"
 trap - EXIT
 
