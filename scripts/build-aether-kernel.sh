@@ -131,6 +131,14 @@ validate_safe_dedicated_dir() {
       echo "ERROR: ${label}='$target' contains a Git repository ($nested_git); refusing destructive cleanup." >&2
       exit 1
     fi
+    if [ -L "$target/$marker" ]; then
+      echo "ERROR: ${label} marker '$target/$marker' is a symlink; refusing destructive cleanup." >&2
+      exit 1
+    fi
+    if [ -e "$target/$marker" ] && [ ! -f "$target/$marker" ]; then
+      echo "ERROR: ${label} marker '$target/$marker' is not a regular file; refusing destructive cleanup." >&2
+      exit 1
+    fi
     first_entry="$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)"
     if [ -n "$first_entry" ] && [ ! -f "$target/$marker" ]; then
       echo "ERROR: existing non-empty ${label}='$target' lacks $marker; refusing wipe of unknown directory." >&2
@@ -139,16 +147,32 @@ validate_safe_dedicated_dir() {
   fi
 }
 
+# Create a missing regular marker file without following symlinks or truncating existing files (R5-P1-02).
+ensure_regular_marker() {
+  local m="$1"
+  if [ -L "$m" ]; then
+    echo "ERROR: refusing symlinked marker '$m'." >&2
+    exit 1
+  fi
+  if [ -e "$m" ] && [ ! -f "$m" ]; then
+    echo "ERROR: marker path '$m' exists and is not a regular file." >&2
+    exit 1
+  fi
+  if [ ! -e "$m" ]; then
+    ( set -C; : > "$m" )
+  fi
+}
+
 validate_safe_dedicated_dir "KERNEL_OUT" "$KERNEL_OUT" ".aether-kernel-out-marker" "$KERNEL_SRC" "$STAGE_DIR"
 validate_safe_dedicated_dir "STAGE_DIR" "$STAGE_DIR" ".aether-kernel-stage-marker" "$KERNEL_SRC" "$KERNEL_OUT"
 mkdir -p "$KERNEL_SRC/common-modules" "$STAGE_DIR"
-: > "$STAGE_DIR/.aether-kernel-stage-marker"
+ensure_regular_marker "$STAGE_DIR/.aether-kernel-stage-marker"
 
 # Start from a fresh controlled build output directory so stale in-tree .ko files from
 # prior builds can NEVER leak into the new build or manifest (P0-01).
 rm -rf "$KERNEL_OUT"
 mkdir -p "$KERNEL_OUT"
-: > "$KERNEL_OUT/.aether-kernel-out-marker"
+ensure_regular_marker "$KERNEL_OUT/.aether-kernel-out-marker"
 
 checkout_pinned_clean "$COMMON_REPO" "$COMMON_BRANCH" "$COMMON_REV" "$KERNEL_SRC/common"
 checkout_pinned_clean "$VDEV_REPO" "$VDEV_BRANCH" "$VDEV_REV" "$KERNEL_SRC/common-modules/virtual-device"
