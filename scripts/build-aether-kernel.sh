@@ -9,10 +9,21 @@
 # Toolchain: LLVM/Clang 19+ + LLD + libelf-dev + libssl-dev + flex + bison + bc + perl + openssl.
 set -euo pipefail
 
-KERNEL_SRC="${1:-/root/aether-kernel-src}"
-KERNEL_OUT="${2:-/root/aether-kernel-out}"
-STAGE_DIR="${3:-/root/aether-kernel-dist}"
+KERNEL_SRC_RAW="${1:-/root/aether-kernel-src}"
+KERNEL_OUT_RAW="${2:-/root/aether-kernel-out}"
+STAGE_DIR_RAW="${3:-/root/aether-kernel-dist}"
 JOBS="${AETHER_KERNEL_JOBS:-$(nproc)}"
+
+if [ -z "$KERNEL_SRC_RAW" ] || [ -z "$KERNEL_OUT_RAW" ] || [ -z "$STAGE_DIR_RAW" ]; then
+  echo "ERROR: KERNEL_SRC, KERNEL_OUT, and STAGE_DIR must all be non-empty paths." >&2
+  exit 1
+fi
+
+# Canonicalize all three directories up front BEFORE any `cd` so relative caller arguments
+# never resolve against a different working directory later in the script (R3-P1-01).
+KERNEL_SRC="$(realpath -m "$KERNEL_SRC_RAW")"
+KERNEL_OUT="$(realpath -m "$KERNEL_OUT_RAW")"
+STAGE_DIR="$(realpath -m "$STAGE_DIR_RAW")"
 
 COMMON_REPO="https://github.com/kuloPo/Kemu-kernel.git"
 COMMON_BRANCH="kemu-6.12.38"
@@ -65,31 +76,27 @@ checkout_pinned_clean() {
   fi
 }
 
-mkdir -p "$KERNEL_SRC/common-modules" "$STAGE_DIR"
-
-# Refuse destructive rm -rf on unsafe, overlapping, or non-dedicated KERNEL_OUT directories (R3-P1-01).
+# Refuse destructive rm -rf on unsafe, overlapping, symlinked, non-directory, nested-git,
+# or unmarked non-empty KERNEL_OUT directories (R3-P1-01).
 validate_safe_output_dir() {
-  local target_raw="$1"
-  local src_raw="$2"
-  local stage_raw="$3"
+  local target="$1"
+  local src="$2"
+  local stage="$3"
   local marker=".aether-kernel-out-marker"
-
-  if [ -z "$target_raw" ] || [ "$target_raw" = "/" ]; then
-    echo "ERROR: KERNEL_OUT must be a non-empty dedicated output path (got '$target_raw')." >&2
-    exit 1
-  fi
-  local target src stage home_abs
-  target="$(realpath -m "$target_raw")"
-  src="$(realpath -m "$src_raw")"
-  stage="$(realpath -m "$stage_raw")"
+  local home_abs
   home_abs="$(realpath -m "${HOME:-/root}")"
 
-  if [ "$target" = "/" ] || [ "$target" = "$home_abs" ] || [ "$target" = "$src" ] || [ "$target" = "$stage" ]; then
+  if [ -z "$target" ] || [ "$target" = "/" ] || [ "$target" = "$home_abs" ] || [ "$target" = "$src" ] || [ "$target" = "$stage" ]; then
     echo "ERROR: refusing to wipe unsafe/overlapping KERNEL_OUT='$target'." >&2
+    exit 1
+  fi
+  if [ "$stage" = "/" ] || [ "$stage" = "$home_abs" ] || [ "$stage" = "$src" ]; then
+    echo "ERROR: refusing unsafe/overlapping STAGE_DIR='$stage'." >&2
     exit 1
   fi
   case "$src/" in
     "$target/"*) echo "ERROR: KERNEL_OUT='$target' is a parent of KERNEL_SRC='$src'." >&2; exit 1 ;;
+    "$stage/"*)  echo "ERROR: STAGE_DIR='$stage' is a parent of KERNEL_SRC='$src'." >&2; exit 1 ;;
   esac
   case "$target/" in
     "$src/"*) echo "ERROR: KERNEL_OUT='$target' is inside KERNEL_SRC='$src'." >&2; exit 1 ;;
@@ -97,17 +104,32 @@ validate_safe_output_dir() {
   case "$stage/" in
     "$target/"*) echo "ERROR: KERNEL_OUT='$target' is a parent of STAGE_DIR='$stage'." >&2; exit 1 ;;
   esac
-  if [ -e "$target/.git" ]; then
-    echo "ERROR: KERNEL_OUT='$target' contains a .git repository; refusing wipe." >&2
+  if [ -L "$target" ]; then
+    echo "ERROR: KERNEL_OUT='$target' is a symlink; refusing wipe." >&2
     exit 1
   fi
-  if [ -d "$target" ] && [ -n "$(ls -A "$target" 2>/dev/null)" ] && [ ! -f "$target/$marker" ]; then
-    echo "ERROR: existing non-empty KERNEL_OUT='$target' lacks $marker; refusing wipe of unknown directory." >&2
+  if [ -e "$target" ] && [ ! -d "$target" ]; then
+    echo "ERROR: KERNEL_OUT='$target' exists and is not a directory; refusing wipe." >&2
     exit 1
+  fi
+  if [ -d "$target" ]; then
+    # Fail closed on unreadable directories or any direct/nested .git checkout (never suppress find errors!).
+    local nested_git first_entry
+    nested_git="$(find "$target" -name .git -print -quit)"
+    if [ -n "$nested_git" ]; then
+      echo "ERROR: KERNEL_OUT='$target' contains a Git repository ($nested_git); refusing wipe." >&2
+      exit 1
+    fi
+    first_entry="$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)"
+    if [ -n "$first_entry" ] && [ ! -f "$target/$marker" ]; then
+      echo "ERROR: existing non-empty KERNEL_OUT='$target' lacks $marker; refusing wipe of unknown directory." >&2
+      exit 1
+    fi
   fi
 }
 
 validate_safe_output_dir "$KERNEL_OUT" "$KERNEL_SRC" "$STAGE_DIR"
+mkdir -p "$KERNEL_SRC/common-modules" "$STAGE_DIR"
 
 # Start from a fresh controlled build output directory so stale in-tree .ko files from
 # prior builds can NEVER leak into the new build or manifest (P0-01).

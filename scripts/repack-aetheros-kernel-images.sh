@@ -15,17 +15,69 @@ if [ ! -f "$KSRC/KERNEL_SHA256SUMS.txt" ]; then
 fi
 (cd "$KSRC" && sha256sum -c --quiet KERNEL_SHA256SUMS.txt)
 
-# Expected closed-set kernel module inventory & partition placement counts (P0-01).
-# Defaults match the verified AetherOS 16 Linux 6.12.38 build (96 GKI + 44 Goldfish = 140 unique;
-# 8 vendor_ramdisk + 96 system_dlkm + 42 vendor = 146 staged placements, with 6 GKI virtio modules
-# shared between vendor_ramdisk and system_dlkm).
-EXPECTED_GKI_MODULES="${AETHER_EXPECTED_GKI_MODULES:-96}"
-EXPECTED_GOLDFISH_MODULES="${AETHER_EXPECTED_GOLDFISH_MODULES:-44}"
-EXPECTED_UNIQUE_MODULES="${AETHER_EXPECTED_UNIQUE_MODULES:-140}"
-EXPECTED_RAMDISK_MODULES="${AETHER_EXPECTED_RAMDISK_MODULES:-8}"
-EXPECTED_SYSTEM_DLKM_MODULES="${AETHER_EXPECTED_SYSTEM_DLKM_MODULES:-96}"
-EXPECTED_VENDOR_MODULES="${AETHER_EXPECTED_VENDOR_MODULES:-42}"
-EXPECTED_TOTAL_PLACEMENTS="${AETHER_EXPECTED_TOTAL_PLACEMENTS:-146}"
+# Immutable closed-set kernel module inventory & partition placement counts (P0-01).
+# Fixed constants matching the verified AetherOS 16 Linux 6.12.38 build (96 GKI + 44 Goldfish =
+# 140 unique; 8 vendor_ramdisk + 96 system_dlkm + 42 vendor = 146 staged placements, with 6 GKI
+# virtio modules shared between vendor_ramdisk and system_dlkm). Not overridable via environment.
+readonly EXPECTED_GKI_MODULES=96
+readonly EXPECTED_GOLDFISH_MODULES=44
+readonly EXPECTED_UNIQUE_MODULES=140
+readonly EXPECTED_RAMDISK_MODULES=8
+readonly EXPECTED_SYSTEM_DLKM_MODULES=96
+readonly EXPECTED_VENDOR_MODULES=42
+readonly EXPECTED_TOTAL_PLACEMENTS=146
+
+# Recursively verify that a staged modules tree contains ONLY the exact expected top-level .ko
+# basenames (catching nested stale modules, missing modules, unexpected extras, and bad vermagic).
+verify_staged_partition_modules() {
+  local dir="$1"
+  local expected_count="$2"
+  shift 2
+  local expected_sorted actual_sorted count bad
+  expected_sorted="$(printf '%s\n' "$@" | sort)"
+  actual_sorted="$(cd "$dir" && find . -type f -name '*.ko' | sed 's|^\./||' | sort)"
+  if [ "$actual_sorted" != "$expected_sorted" ]; then
+    echo "ERROR: staged recursive .ko set mismatch in $dir!" >&2
+    diff -u <(printf '%s\n' "$expected_sorted") <(printf '%s\n' "$actual_sorted") >&2 || true
+    exit 1
+  fi
+  count=0
+  bad=0
+  while IFS= read -r rel_f; do
+    [ -n "$rel_f" ] || continue
+    count=$((count + 1))
+    vm=$(modinfo -F vermagic "$dir/$rel_f" 2>/dev/null || true)
+    if [[ "$vm" != 6.12.38-android16-aetheros+* ]]; then
+      echo "BAD VERMAGIC: $dir/$rel_f -> $vm" >&2
+      bad=$((bad + 1))
+    fi
+  done <<< "$actual_sorted"
+  echo "  [staged] $dir: $count .ko modules (expected=$expected_count, recursive exact-set match, bad_vermagic=$bad)"
+  if [ "$bad" -ne 0 ] || [ "$count" -ne "$expected_count" ]; then
+    echo "ERROR: staged module verification failed for $dir" >&2
+    exit 1
+  fi
+}
+
+# Reconcile an AOSP image filter file_list.txt so its lib/modules/*.ko entries exactly equal
+# the manifest-derived module basenames (no stale prebuilt entries can sneak in, P0-01).
+reconcile_ko_filter_list() {
+  local fl="$1"
+  local expected_count="$2"
+  shift 2
+  if [ ! -f "$fl" ]; then
+    echo "ERROR: missing image filter list: $fl" >&2
+    exit 1
+  fi
+  sed -i '/^lib\/modules\/.*\.ko$/d' "$fl"
+  printf 'lib/modules/%s\n' "$@" | sort >> "$fl"
+  local fl_count
+  fl_count="$(grep -c '^lib/modules/.*\.ko$' "$fl")"
+  if [ "$fl_count" -ne "$expected_count" ]; then
+    echo "ERROR: reconciled filter list $fl has $fl_count .ko entries, expected $expected_count" >&2
+    exit 1
+  fi
+}
 
 # Enforce exact closed-set membership: fail closed if ANY unlisted .ko exists in $KSRC (P0-01).
 MANIFEST_KOS="$(awk '$2 ~ /^(gki_modules|goldfish_modules)\/.*\.ko$/ { print $2 }' "$KSRC/KERNEL_SHA256SUMS.txt" | sort)"
@@ -120,13 +172,28 @@ basename -a "${VR_MODS[@]}" > "$DEP_VR/lib/modules/0.0/modules.load"
 out/host/linux-x86/bin/depmod -b "$DEP_VR" 0.0
 sed -i.tmp -e 's|\([^: ]*lib/modules/[^: ]*\)|/\1|g' "$DEP_VR/lib/modules/0.0/modules.dep"
 
-rm -f "$OUT/vendor_ramdisk/lib/modules/"*.ko
+rm -rf "$OUT/vendor_ramdisk/lib/modules"
+mkdir -p "$OUT/vendor_ramdisk/lib/modules"
 cp "${VR_MODS[@]}" "$OUT/vendor_ramdisk/lib/modules/"
 cp "$DEP_VR/lib/modules/0.0/modules.dep" "$DEP_VR/lib/modules/0.0/modules.alias" "$DEP_VR/lib/modules/0.0/modules.softdep" "$DEP_VR/lib/modules/0.0/modules.load" "$OUT/vendor_ramdisk/lib/modules/"
+
+VR_BASENAMES=()
+for m in "${VR_MODS[@]}"; do VR_BASENAMES+=("$(basename "$m")"); done
+verify_staged_partition_modules "$OUT/vendor_ramdisk/lib/modules" "$EXPECTED_RAMDISK_MODULES" "${VR_BASENAMES[@]}"
 
 out/host/linux-x86/bin/mkbootfs -d "$OUT/system" "$OUT/vendor_ramdisk" \
   | out/host/linux-x86/bin/lz4 -l -12 --favor-decSpeed \
   > "$OUT/obj/PACKAGING/vendor_boot_intermediates/vendor_ramdisk.cpio.lz4"
+
+# Verify PACKED vendor_ramdisk.cpio.lz4 contains ONLY the exact expected 8 .ko modules (P0-01)
+PACKED_VR_KOS="$(out/host/linux-x86/bin/lz4 -dc "$OUT/obj/PACKAGING/vendor_boot_intermediates/vendor_ramdisk.cpio.lz4" | cpio -t 2>/dev/null | grep '\.ko$' | sort)"
+EXPECTED_VR_PACKED="$(printf 'lib/modules/%s\n' "${VR_BASENAMES[@]}" | sort)"
+if [ "$PACKED_VR_KOS" != "$EXPECTED_VR_PACKED" ]; then
+  echo "ERROR: packed vendor_ramdisk.cpio.lz4 .ko set does not match manifest!" >&2
+  diff -u <(printf '%s\n' "$EXPECTED_VR_PACKED") <(printf '%s\n' "$PACKED_VR_KOS") >&2 || true
+  exit 1
+fi
+echo "  [packed] vendor_ramdisk.cpio.lz4: exact $EXPECTED_RAMDISK_MODULES .ko set verified"
 
 out/host/linux-x86/bin/mkbootimg \
   --dtb "$OUT/dtb.img" \
@@ -160,10 +227,12 @@ mkdir -p "$OUT/system_dlkm/lib/modules"
 cp "${PREBUILT_GKI_KOS[@]}" "$OUT/system_dlkm/lib/modules/"
 cp "$DEP_SYS/lib/modules/0.0/modules.dep" "$DEP_SYS/lib/modules/0.0/modules.alias" "$DEP_SYS/lib/modules/0.0/modules.softdep" "$DEP_SYS/lib/modules/0.0/modules.load" "$OUT/system_dlkm/lib/modules/"
 
-# Remove optional rust_binder.ko from system_dlkm file_list if present; ensure virtio_balloon.ko is listed
+# Verify staged tree recursively & reconcile system_dlkm file_list.txt strictly against manifest BEFORE image build (P0-01)
+GKI_BASENAMES=()
+for m in "${PREBUILT_GKI_KOS[@]}"; do GKI_BASENAMES+=("$(basename "$m")"); done
+verify_staged_partition_modules "$OUT/system_dlkm/lib/modules" "$EXPECTED_SYSTEM_DLKM_MODULES" "${GKI_BASENAMES[@]}"
 SDLKM_FL="$OUT/obj/PACKAGING/system_dlkm_intermediates/file_list.txt"
-sed -i '/rust_binder\.ko/d' "$SDLKM_FL"
-grep -q 'virtio_balloon\.ko' "$SDLKM_FL" || echo "lib/modules/virtio_balloon.ko" >> "$SDLKM_FL"
+reconcile_ko_filter_list "$SDLKM_FL" "$EXPECTED_SYSTEM_DLKM_MODULES" "${GKI_BASENAMES[@]}"
 
 cat > "$OUT/obj/PACKAGING/system_dlkm_intermediates/system_dlkm_image_info.txt" <<EOF
 avb_avbtool=avbtool
@@ -193,6 +262,27 @@ PATH="out/host/linux-x86/bin/:system/extras/ext4_utils/:$PATH" \
   "$OUT/system"
 echo "Built system_dlkm.img ($(stat -c %s "$OUT/system_dlkm.img") bytes)"
 
+# Verify PACKED system_dlkm.img (erofs) contains ONLY the exact expected 96 .ko modules (P0-01)
+SDLKM_VERIFY_TMP="$(mktemp -d)"
+trap 'rm -rf "$SDLKM_VERIFY_TMP"' EXIT
+if command -v fsck.erofs >/dev/null 2>&1 || [ -x out/host/linux-x86/bin/fsck.erofs ]; then
+  FSCK_EROFS="$(command -v fsck.erofs || echo out/host/linux-x86/bin/fsck.erofs)"
+  "$FSCK_EROFS" --extract="$SDLKM_VERIFY_TMP" "$OUT/system_dlkm.img" >/dev/null
+  PACKED_SDLKM_KOS="$(cd "$SDLKM_VERIFY_TMP" && find . -type f -name '*.ko' | sed 's|^\./||' | sort)"
+  EXPECTED_SDLKM_PACKED="$(printf 'lib/modules/%s\n' "${GKI_BASENAMES[@]}" | sort)"
+  if [ "$PACKED_SDLKM_KOS" != "$EXPECTED_SDLKM_PACKED" ]; then
+    echo "ERROR: packed system_dlkm.img .ko set does not match manifest!" >&2
+    diff -u <(printf '%s\n' "$EXPECTED_SDLKM_PACKED") <(printf '%s\n' "$PACKED_SDLKM_KOS") >&2 || true
+    exit 1
+  fi
+  echo "  [packed] system_dlkm.img: exact $EXPECTED_SYSTEM_DLKM_MODULES .ko set verified"
+else
+  echo "ERROR: fsck.erofs not found; cannot verify packed system_dlkm.img module set" >&2
+  exit 1
+fi
+rm -rf "$SDLKM_VERIFY_TMP"
+trap - EXIT
+
 echo "=== 5. Rebuild vendor.img (${EXPECTED_VENDOR_MODULES} source-built goldfish/virtual-device .ko) ==="
 DEP_VND="$OUT/obj/PACKAGING/depmod_VENDOR_intermediates"
 rm -rf "$DEP_VND"
@@ -220,8 +310,12 @@ mkdir -p "$OUT/vendor/lib/modules"
 cp "${VENDOR_KOS[@]}" "$OUT/vendor/lib/modules/"
 cp "$DEP_VND/lib/modules/0.0/modules.dep" "$DEP_VND/lib/modules/0.0/modules.alias" "$DEP_VND/lib/modules/0.0/modules.softdep" "$DEP_VND/lib/modules/0.0/modules.load" "$OUT/vendor/lib/modules/"
 
+# Verify staged tree recursively & reconcile vendor file_list.txt strictly against manifest BEFORE image build (P0-01)
+VND_BASENAMES=()
+for m in "${VENDOR_KOS[@]}"; do VND_BASENAMES+=("$(basename "$m")"); done
+verify_staged_partition_modules "$OUT/vendor/lib/modules" "$EXPECTED_VENDOR_MODULES" "${VND_BASENAMES[@]}"
 VND_FL="$OUT/obj/PACKAGING/vendor_intermediates/file_list.txt"
-sed -i '/virtio-media\.ko/d' "$VND_FL"
+reconcile_ko_filter_list "$VND_FL" "$EXPECTED_VENDOR_MODULES" "${VND_BASENAMES[@]}"
 
 cat > "$OUT/obj/PACKAGING/vendor_intermediates/vendor_image_info.txt" <<EOF
 avb_avbtool=avbtool
@@ -250,6 +344,22 @@ PATH="out/host/linux-x86/bin/:system/extras/ext4_utils/:$PATH" \
   "$OUT/vendor.img" \
   "$OUT/system"
 echo "Built vendor.img ($(stat -c %s "$OUT/vendor.img") bytes)"
+
+# Verify PACKED vendor.img (ext4) contains ONLY the exact expected 42 .ko modules (P0-01)
+if command -v debugfs >/dev/null 2>&1 || [ -x out/host/linux-x86/bin/debugfs ]; then
+  DEBUGFS_BIN="$(command -v debugfs || echo out/host/linux-x86/bin/debugfs)"
+  PACKED_VND_KOS="$("$DEBUGFS_BIN" -R "ls -p /lib/modules" "$OUT/vendor.img" 2>/dev/null | awk -F'/' 'NF>=6 && $6 ~ /\.ko$/ { print $6 }' | sort)"
+  EXPECTED_VND_PACKED="$(printf '%s\n' "${VND_BASENAMES[@]}" | sort)"
+  if [ "$PACKED_VND_KOS" != "$EXPECTED_VND_PACKED" ]; then
+    echo "ERROR: packed vendor.img /lib/modules .ko set does not match manifest!" >&2
+    diff -u <(printf '%s\n' "$EXPECTED_VND_PACKED") <(printf '%s\n' "$PACKED_VND_KOS") >&2 || true
+    exit 1
+  fi
+  echo "  [packed] vendor.img: exact $EXPECTED_VENDOR_MODULES .ko set verified"
+else
+  echo "ERROR: debugfs not found; cannot verify packed vendor.img module set" >&2
+  exit 1
+fi
 
 echo "=== 6. Remove ro.berberis.flags=disable-ir-check & rebuild system.img ==="
 sed -i '/^ro\.berberis\.flags=disable-ir-check$/d' "$OUT/system/build.prop"
@@ -340,36 +450,13 @@ SGDISK=out/host/linux-x86/bin/sgdisk SIMG2IMG=out/host/linux-x86/bin/simg2img \
   -i "$OUT/system-qemu-config.txt" \
   -o "$OUT/system-qemu.img"
 
-echo "=== 8. Final closed-set inventory & ABI sanity check of all .ko in staged partitions ==="
-check_partition_modules() {
-  local dir="$1"
-  local expected_count="$2"
-  local count=0
-  local bad=0
-  while IFS= read -r -d '' f; do
-    count=$((count + 1))
-    vm=$(modinfo -F vermagic "$f" 2>/dev/null || true)
-    if [[ "$vm" != 6.12.38-android16-aetheros+* ]]; then
-      echo "BAD VERMAGIC: $f -> $vm" >&2
-      bad=$((bad + 1))
-    fi
-  done < <(find "$dir" -maxdepth 1 -type f -name '*.ko' -print0)
-  echo "  $dir: $count .ko modules (expected=$expected_count), mismatched_vermagic=$bad"
-  if [ "$bad" -ne 0 ] || [ "$count" -ne "$expected_count" ]; then
-    echo "ERROR: partition module check failed for $dir (got=$count expected=$expected_count bad_vermagic=$bad)" >&2
-    exit 1
-  fi
-}
-
-check_partition_modules "$OUT/vendor_ramdisk/lib/modules" "$EXPECTED_RAMDISK_MODULES"
-check_partition_modules "$OUT/system_dlkm/lib/modules" "$EXPECTED_SYSTEM_DLKM_MODULES"
-check_partition_modules "$OUT/vendor/lib/modules" "$EXPECTED_VENDOR_MODULES"
+echo "=== 8. Final summary of closed-set verified staged & packed .ko partitions ==="
 ALL_OK=$((EXPECTED_RAMDISK_MODULES + EXPECTED_SYSTEM_DLKM_MODULES + EXPECTED_VENDOR_MODULES))
 if [ "$ALL_OK" -ne "$EXPECTED_TOTAL_PLACEMENTS" ]; then
   echo "ERROR: total placement count $ALL_OK != expected $EXPECTED_TOTAL_PLACEMENTS" >&2
   exit 1
 fi
-echo "SUCCESS! Repacked AetherOS 16 from closed-set verified build output 6.12.38-android16-aetheros+ ($UNIQUE_KO_COUNT unique .ko -> $ALL_OK staged partition placements: $EXPECTED_RAMDISK_MODULES vendor_ramdisk + $EXPECTED_SYSTEM_DLKM_MODULES system_dlkm + $EXPECTED_VENDOR_MODULES vendor, incl. 6 GKI modules shared between vendor_ramdisk and system_dlkm) with Berberis IR checks ON!"
+echo "SUCCESS! Repacked AetherOS 16 from closed-set verified build output 6.12.38-android16-aetheros+ ($UNIQUE_KO_COUNT unique .ko -> $ALL_OK verified packed partition placements: $EXPECTED_RAMDISK_MODULES vendor_ramdisk + $EXPECTED_SYSTEM_DLKM_MODULES system_dlkm + $EXPECTED_VENDOR_MODULES vendor, incl. 6 GKI modules shared between vendor_ramdisk and system_dlkm) with Berberis IR checks ON!"
 ls -lh "$OUT/kernel-ranchu" "$OUT/ramdisk-qemu.img" "$OUT/system-qemu.img" "$OUT/vbmeta.img" "$OUT/super.img"
 
 # Regenerate VerifiedBootParams.textproto for newly signed vbmeta.img + system.img
