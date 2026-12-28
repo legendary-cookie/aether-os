@@ -268,51 +268,9 @@ for d in "${OOT_DIRS[@]}"; do
   find "$d" -maxdepth 2 -name '*.ko' -exec cp -f {} "$STAGE_DIR/goldfish_modules/" \;
 done
 
-# Route in-tree modules authoritatively against provenance/local-6.12.38-module-inventory.txt
-# so GKI (96) vs Goldfish (44) placements match the closed-set reference inventory 1:1 (R7-P1-09).
-if [ ! -f "$MODULE_INVENTORY_FILE" ]; then
-  echo "ERROR: module inventory file not found at $MODULE_INVENTORY_FILE" >&2
-  exit 1
-fi
-declare -A INV_BUCKET
-while IFS= read -r line; do
-  line="${line%$'\r'}"
-  case "$line" in
-    ""|\#*) continue ;;
-  esac
-  rel="${line##*  }"
-  bucket="${rel%%/*}"
-  modname="${rel#*/}"
-  INV_BUCKET["$modname"]="$bucket"
-done < "$MODULE_INVENTORY_FILE"
-
-while IFS= read -r -d '' ko; do
-  bn="$(basename "$ko")"
-  bucket="${INV_BUCKET[$bn]:-}"
-  case "$bucket" in
-    goldfish_modules)
-      cp -f "$ko" "$STAGE_DIR/goldfish_modules/$bn"
-      ;;
-    gki_modules)
-      cp -f "$ko" "$STAGE_DIR/gki_modules/$bn"
-      ;;
-    "")
-      # Fallback only for unlisted debug/experimental modules; strict closed-set check below flags drift.
-      cp -f "$ko" "$STAGE_DIR/gki_modules/$bn"
-      ;;
-  esac
-done < <(find "$KERNEL_OUT" -path "$KERNEL_OUT/oot-*" -prune -o -name '*.ko' -print0)
-
-# Enforce exact 1:1 closed-set placement match against MODULE_INVENTORY_FILE (R7-P1-09).
-ACTUAL_LIST="$(mktemp)"
-EXPECTED_LIST="$(mktemp)"
-trap 'rm -f "$ACTUAL_LIST" "$EXPECTED_LIST"' EXIT
-(cd "$STAGE_DIR" && find gki_modules goldfish_modules -type f -name '*.ko' | sort) > "$ACTUAL_LIST"
-awk '!/^#/ && NF>=2 { gsub(/\r$/, "", $2); print $2 }' "$MODULE_INVENTORY_FILE" | sort > "$EXPECTED_LIST"
-if ! diff -u "$EXPECTED_LIST" "$ACTUAL_LIST"; then
-  echo "ERROR: staged module placement diverges from $MODULE_INVENTORY_FILE" >&2
-  exit 1
-fi
+# Route in-tree modules authoritatively via scripts/route-kernel-modules.sh and verify exact 1:1
+# closed-set placement parity against provenance/local-6.12.38-module-inventory.txt (R7-P1-09 / R8-P2-05).
+bash "$SCRIPT_DIR/route-kernel-modules.sh" "$KERNEL_OUT" "$STAGE_DIR" "$MODULE_INVENTORY_FILE"
 
 # Generate deterministic provenance SHA-256 manifest from controlled build outputs (P0-01)
 (

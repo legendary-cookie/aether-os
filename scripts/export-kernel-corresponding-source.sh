@@ -74,14 +74,15 @@ reject_overlap "KERNEL_SRC" "$KERNEL_SRC" "OUT_DIR" "$OUT_DIR"
 reject_overlap "REPO_ROOT" "$REPO_ABS" "OUT_DIR" "$OUT_DIR"
 reject_overlap "REPO_ROOT" "$REPO_ABS" "KERNEL_SRC" "$KERNEL_SRC"
 
-# Validate REPO_ROOT is a clean Git checkout so copied scripts/provenance are revision-pinned (R7-P1-08).
+# Validate REPO_ROOT is a clean Git checkout so copied scripts/provenance are revision-pinned (R7-P1-08 / R8-P2-05).
 if [ ! -d "$REPO_ABS/.git" ]; then
   echo "ERROR: aether-os repository root '$REPO_ABS' is not a Git checkout." >&2
   exit 1
 fi
-if [ -n "$(git -C "$REPO_ABS" status --porcelain)" ]; then
+REPO_STATUS="$(git -C "$REPO_ABS" status --porcelain)"
+if [ -n "$REPO_STATUS" ]; then
   echo "ERROR: aether-os repository '$REPO_ABS' has uncommitted changes; refusing non-reproducible export." >&2
-  git -C "$REPO_ABS" status --short >&2
+  printf '%s\n' "$REPO_STATUS" >&2
   exit 1
 fi
 AETHER_OS_REV="$(git -C "$REPO_ABS" rev-parse HEAD)"
@@ -129,24 +130,29 @@ ensure_pinned_clean_repo() {
     fi
     git -C "$dest" checkout --detach "$rev"
   else
-    if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+    local pre_status
+    pre_status="$(git -C "$dest" status --porcelain)"
+    if [ -n "$pre_status" ]; then
       echo "ERROR: $dest is dirty; refusing non-clean corresponding-source export." >&2
       exit 1
     fi
-    if [ "$(git -C "$dest" rev-parse HEAD)" != "$rev" ]; then
+    local cur_rev
+    cur_rev="$(git -C "$dest" rev-parse HEAD)"
+    if [ "$cur_rev" != "$rev" ]; then
       git -C "$dest" fetch --depth=1 origin "$rev" || git -C "$dest" fetch origin "$branch"
       git -C "$dest" checkout --detach "$rev"
     fi
   fi
 
-  local actual
+  local actual post_status
   actual="$(git -C "$dest" rev-parse HEAD)"
   if [ "$actual" != "$rev" ]; then
     echo "ERROR: expected $rev in $dest, got $actual" >&2
     exit 1
   fi
-  # Re-verify clean working tree AFTER checkout (R7-P1-08).
-  if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+  # Re-verify clean working tree AFTER checkout (R7-P1-08 / R8-P2-05).
+  post_status="$(git -C "$dest" status --porcelain)"
+  if [ -n "$post_status" ]; then
     echo "ERROR: $dest became dirty after checkout; refusing export." >&2
     exit 1
   fi
@@ -181,6 +187,7 @@ cp --no-dereference "$REPO_ABS/provenance/local-6.12.38-module-inventory.txt" "$
 cp --no-dereference "$REPO_ABS/provenance/KERNEL_SHA256SUMS.txt" "$STAGE_TMP/KERNEL_SHA256SUMS.txt"
 cp --no-dereference "$REPO_ABS/provenance/CORRESPONDING_SOURCE.md" "$STAGE_TMP/CORRESPONDING_SOURCE.md"
 cp --no-dereference "$REPO_ABS/scripts/build-aether-kernel.sh" "$STAGE_TMP/build-aether-kernel.sh"
+cp --no-dereference "$REPO_ABS/scripts/route-kernel-modules.sh" "$STAGE_TMP/route-kernel-modules.sh"
 cp --no-dereference "$REPO_ABS/scripts/repack-aetheros-kernel-images.sh" "$STAGE_TMP/repack-aetheros-kernel-images.sh"
 
 cat > "$STAGE_TMP/BUNDLE_PROVENANCE.json" <<EOF
@@ -206,6 +213,7 @@ EOF
     "CORRESPONDING_SOURCE.md" \
     "BUNDLE_PROVENANCE.json" \
     "build-aether-kernel.sh" \
+    "route-kernel-modules.sh" \
     "repack-aetheros-kernel-images.sh" \
     > CORRESPONDING_SOURCE_SHA256SUMS.txt
   sha256sum -c --quiet CORRESPONDING_SOURCE_SHA256SUMS.txt
