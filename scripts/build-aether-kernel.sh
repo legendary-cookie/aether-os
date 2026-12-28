@@ -68,10 +68,12 @@ checkout_pinned_clean() {
     fi
     git -C "$dest" checkout --detach "$expected_rev"
   else
-    # Fail closed on local modifications or untracked build contamination (P0-01).
-    if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+    # Fail closed on local modifications, untracked build contamination, OR failed git status (P0-01 / R9-P2-01).
+    local pre_status
+    pre_status="$(git -C "$dest" status --porcelain)"
+    if [ -n "$pre_status" ]; then
       echo "ERROR: source repository at $dest is dirty; refusing non-reproducible kernel build." >&2
-      git -C "$dest" status --short >&2
+      printf '%s\n' "$pre_status" >&2
       exit 1
     fi
     local cur_rev
@@ -90,7 +92,9 @@ checkout_pinned_clean() {
     echo "ERROR: expected pinned commit $expected_rev in $dest, got $actual_rev" >&2
     exit 1
   fi
-  if [ -n "$(git -C "$dest" status --porcelain)" ]; then
+  local post_status
+  post_status="$(git -C "$dest" status --porcelain)"
+  if [ -n "$post_status" ]; then
     echo "ERROR: repository $dest became dirty after checkout" >&2
     exit 1
   fi
