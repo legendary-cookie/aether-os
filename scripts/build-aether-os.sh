@@ -57,6 +57,7 @@ android_app_import {
     name: "AetherHome",
     apk: "AetherHome.apk",
     presigned: true,
+    preprocessed: true,
     product_specific: true,
     dex_preopt: {
         enabled: false,
