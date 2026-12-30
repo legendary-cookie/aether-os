@@ -11,6 +11,12 @@ LOCAL_ENABLE_LIGHT := false
 
 $(call inherit-product, device/google/cuttlefish/vsoc_x86_64_only/phone/aosp_cf.mk)
 
+# Enable open-source Digitalis ARM64-to-x86_64 Berberis binary translation (Apache-2.0)
+$(call inherit-product-if-exists, frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk)
+
+# Enforcing vendor SELinux overlay for AetherOS Crosvm-Native
+BOARD_VENDOR_SEPOLICY_DIRS += device/google/cuttlefish/vsoc_x86_64_only/phone/sepolicy/vendor
+
 # Keep Berberis IR validation enabled by default for release translator safety.
 ifeq ($(AETHER_BERBERIS_DISABLE_IR_CHECK),true)
 PRODUCT_PRODUCT_PROPERTIES += \

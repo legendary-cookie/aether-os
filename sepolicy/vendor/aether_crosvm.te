@@ -1,0 +1,26 @@
+# Copyright (C) 2026 AetherDroid Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Enforcing vendor SELinux policy overlay for AetherOS Crosvm-Native.
+# Addresses real AVC denials observed in logcat_gfx_diag.log without
+# permissive domains or weakening AOSP neverallow rules.
+
+# Graphics / media / bootanim reading vendor_default_prop
+get_prop(surfaceflinger, vendor_default_prop)
+get_prop(mediaswcodec, vendor_default_prop)
+get_prop(bootanim, vendor_default_prop)
+
+# Audio HALs and storaged querying statsbootstrap_service
+allow hal_audio_default statsbootstrap_service:service_manager find;
+allow audio_vendor_parameter_parser statsbootstrap_service:service_manager find;
+allow storaged statsbootstrap_service:service_manager find;
+
+# BootAnimation Perfetto tracing producer socket
+allow bootanim traced_producer_socket:sock_file write;
+allow bootanim traced:unix_stream_socket connectto;
+
+# Intentionally NOT granted here (AOSP neverallow / coredomain boundaries):
+# - hal_graphics_composer_default -> default_prop (vendor domain reading default_prop)
+# - flags_health_check -> *_prop (coredomain reading arbitrary vendor/ctl props)
+# - init -> debugfs_bootreceiver_tracing (debugfs write in user builds)
+# - crash_dump -> keystore:process ptrace

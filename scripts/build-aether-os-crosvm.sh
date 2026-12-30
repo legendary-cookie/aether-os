@@ -7,8 +7,17 @@ AOSP_SRC="${1:-/root/aether-os-src}"
 OUT_STAGE="${2:-/mnt/c/Users/Zhen Li/.gemini/antigravity/scratch/aetherdroid/runtime/aether-os/aetheros-16-crosvm}"
 AETHER_OS_REPO="${3:-/mnt/c/Users/Zhen Li/.gemini/antigravity/scratch/aether-os}"
 AETHER_HOME_APK="${4:-}"
+AETHER_TARGET="${AETHER_OS_TARGET:-aether_crosvm_x86_64}"
 JOBS="${AETHER_OS_JOBS:-6}"
 BUILD_VARIANT="${AETHER_OS_VARIANT:-userdebug}"
+
+case "$AETHER_TARGET" in
+  aether_crosvm_x86_64|aether_12l_light_x86_64|aether_11_x86_64) ;;
+  *)
+    echo "[aether-os-crosvm] ERROR: Unsupported AETHER_OS_TARGET '$AETHER_TARGET'" >&2
+    exit 1
+    ;;
+esac
 
 if [[ "$BUILD_VARIANT" != "user" && "$BUILD_VARIANT" != "userdebug" ]]; then
   echo "[aether-os-crosvm] ERROR: AETHER_OS_VARIANT must be 'user' or 'userdebug' (got '$BUILD_VARIANT')" >&2
@@ -21,20 +30,27 @@ if [ ! -f "$NOTICE_SCRIPT" ]; then
   exit 1
 fi
 
-echo "[aether-os-crosvm] Staging aether_crosvm_x86_64.mk into $AOSP_SRC/device/google/cuttlefish/vsoc_x86_64_only/phone/"
-cp "$AETHER_OS_REPO/products/aether_crosvm_x86_64.mk" \
-   "$AOSP_SRC/device/google/cuttlefish/vsoc_x86_64_only/phone/aether_crosvm_x86_64.mk"
+echo "[aether-os-crosvm] Staging ${AETHER_TARGET}.mk and vendor sepolicy into $AOSP_SRC/device/google/cuttlefish/vsoc_x86_64_only/phone/"
+cp "$AETHER_OS_REPO/products/${AETHER_TARGET}.mk" \
+   "$AOSP_SRC/device/google/cuttlefish/vsoc_x86_64_only/phone/${AETHER_TARGET}.mk"
+if [ -d "$AETHER_OS_REPO/sepolicy/vendor" ]; then
+  rm -rf "$AOSP_SRC/device/google/cuttlefish/vsoc_x86_64_only/phone/sepolicy/vendor"
+  mkdir -p "$AOSP_SRC/device/google/cuttlefish/vsoc_x86_64_only/phone/sepolicy/vendor"
+  cp -r "$AETHER_OS_REPO/sepolicy/vendor/." \
+        "$AOSP_SRC/device/google/cuttlefish/vsoc_x86_64_only/phone/sepolicy/vendor/"
+fi
 
 AP_MK="$AOSP_SRC/device/google/cuttlefish/AndroidProducts.mk"
-if ! grep -q "aether_crosvm_x86_64" "$AP_MK"; then
-  python3 - "$AP_MK" <<'PY'
+if ! grep -q "$AETHER_TARGET" "$AP_MK"; then
+  python3 - "$AP_MK" "$AETHER_TARGET" <<'PY'
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
+target = sys.argv[2]
 txt = p.read_text(encoding="utf-8")
 anchor = "aosp_cf_x86_64_only_phone:$(LOCAL_DIR)/vsoc_x86_64_only/phone/aosp_cf.mk \\"
 assert anchor in txt, "Anchor not found in cuttlefish AndroidProducts.mk"
-txt = txt.replace(anchor, anchor + "\n\taether_crosvm_x86_64:$(LOCAL_DIR)/vsoc_x86_64_only/phone/aether_crosvm_x86_64.mk \\", 1)
+txt = txt.replace(anchor, anchor + f"\n\t{target}:$(LOCAL_DIR)/vsoc_x86_64_only/phone/{target}.mk \\", 1)
 p.write_text(txt, encoding="utf-8")
 PY
 fi
@@ -79,7 +95,7 @@ swapon /swapfile_aosp 2>/dev/null || true
 
 set +u
 source build/envsetup.sh
-lunch "aether_crosvm_x86_64-trunk_staging-${BUILD_VARIANT}"
+lunch "${AETHER_TARGET}-trunk_staging-${BUILD_VARIANT}"
 set -u
 
 echo "[aether-os-crosvm] Building AetherOS 16 Crosvm-Native (m -j$JOBS, variant=$BUILD_VARIANT)..."
