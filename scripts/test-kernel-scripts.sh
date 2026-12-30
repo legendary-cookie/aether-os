@@ -54,8 +54,8 @@ bash "$ROUTER" "$SYN_OUT" "$SYN_STAGE" "$INVENTORY"
 
 GKI_COUNT="$(find "$SYN_STAGE/gki_modules" -type f -name '*.ko' | wc -l)"
 GF_COUNT="$(find "$SYN_STAGE/goldfish_modules" -type f -name '*.ko' | wc -l)"
-if [ "$GKI_COUNT" -ne 96 ] || [ "$GF_COUNT" -ne 44 ]; then
-  echo "FAIL: production router produced $GKI_COUNT GKI + $GF_COUNT Goldfish (expected 96 + 44)" >&2
+if [ "$GKI_COUNT" -ne 97 ] || [ "$GF_COUNT" -ne 44 ]; then
+  echo "FAIL: production router produced $GKI_COUNT GKI + $GF_COUNT Goldfish (expected 97 + 44)" >&2
   exit 1
 fi
 for must_gf in btintel.ko btusb.ko cfg80211.ko mac80211.ko virtio-gpu.ko; do
@@ -64,7 +64,7 @@ for must_gf in btintel.ko btusb.ko cfg80211.ko mac80211.ko virtio-gpu.ko; do
     exit 1
   fi
 done
-echo "[PASS] Production route-kernel-modules.sh verified: 96 GKI + 44 Goldfish = 140 modules"
+echo "[PASS] Production route-kernel-modules.sh verified: 97 GKI + 44 Goldfish = 141 modules"
 
 # Negative drift check: adding an unexpected .ko MUST cause route-kernel-modules.sh to fail closed
 printf 'EXTRA\n' > "$SYN_OUT/drivers/net/unexpected_drift.ko"
